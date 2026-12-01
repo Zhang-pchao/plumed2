@@ -1,0 +1,3 @@
+d: DISTANCE ATOMS=1,2 NOPBC
+s: TGES ARG=d FILE=field.dat
+PRINT ARG=d,s.bias FILE=colvar FMT=%12.8f
