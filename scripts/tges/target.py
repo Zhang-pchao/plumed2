@@ -40,6 +40,7 @@ def fit_grid(
     kbt,
     *,
     domain=None,
+    diffusivity=None,
     scale=None,
     source=None,
     sink=None,
@@ -59,8 +60,11 @@ def fit_grid(
     """phi and cap are expressed in kBT; the returned MD field is in energy units.
 
     mode='grid' retains physical boundaries but uses complete open facets.
-    mode='flat' is a uniform-density target. One unresolved basin gets a
-    regularized exploratory flattening field in either fitted mode.
+    Optional scalar diffusivity is measured in the coordinates divided by scale.
+    Supply a positive scalar or nodal grid. Harmonic edge averages multiply both
+    graph choices identically. mode='flat' is a uniform-density target.
+    One unresolved basin gets a regularized exploratory flattening field
+    in either fitted mode.
     """
     phi = np.asarray(phi, dtype=float)
     if not np.isfinite(kbt) or kbt <= 0 or not 0 <= exploration <= 1 or smooth < 0:
@@ -70,6 +74,28 @@ def fit_grid(
     ):
         raise ValueError("Unknown target mode or invalid bias cap")
     mesh = Mesh.build(limits, periodic, phi, domain, scale, levels, leakage)
+    edge_diffusivity = np.ones(len(mesh.edges))
+    if diffusivity is not None:
+        nodal_diffusivity = np.asarray(diffusivity, dtype=float)
+        if (
+            nodal_diffusivity.shape not in ((), phi.shape)
+            or not np.isfinite(nodal_diffusivity).all()
+            or np.any(nodal_diffusivity <= 0)
+        ):
+            raise ValueError(
+                "Diffusivity must be a positive scalar or a finite positive nodal grid"
+            )
+        nodal_diffusivity = np.broadcast_to(nodal_diffusivity, phi.shape)
+        live = mesh.ids >= 0
+        cell_diffusivity = np.mean(
+            [
+                nodal_diffusivity[tuple(axis[live] for axis in corner)]
+                for corner in mesh.corners
+            ],
+            axis=0,
+        )
+        first, second = cell_diffusivity[mesh.edges].T
+        edge_diffusivity = 2 / (1 / first + 1 / second)
     density = np.exp(-np.clip(mesh.energy - mesh.energy.min(), 0, 700))
     pi = mesh.volume * density
     pi /= pi.sum()
@@ -89,6 +115,7 @@ def fit_grid(
             demand,
             pi,
             geometry=mode == "tges",
+            mobility=edge_diffusivity,
             eta=eta,
             floor_fraction=floor_fraction,
         )
@@ -146,6 +173,8 @@ def fit_grid(
     biased /= biased.sum()
     info.update(
         mode=mode,
+        diffusivity_min=float(edge_diffusivity.min()),
+        diffusivity_max=float(edge_diffusivity.max()),
         mix=mix,
         dimension=phi.ndim,
         cells=len(pi),
@@ -163,6 +192,7 @@ def fit_grid(
         "edges": mesh.edges,
         "ordinary": mesh.ordinary,
         "geometric": mesh.geometric,
+        "edge_diffusivity": edge_diffusivity,
         "pi": pi,
         "mass": mass,
         "applied_mass": biased,

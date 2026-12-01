@@ -99,7 +99,15 @@ def main():
             )
         options = {
             k: z[k]
-            for k in ("domain", "scale", "source", "sink", "demand", "levels")
+            for k in (
+                "domain",
+                "scale",
+                "source",
+                "sink",
+                "demand",
+                "levels",
+                "diffusivity",
+            )
             if k in z
         }
         field, detail, state = fit_grid(

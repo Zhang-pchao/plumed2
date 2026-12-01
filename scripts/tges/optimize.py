@@ -50,6 +50,7 @@ def optimize(
     pi,
     *,
     geometry=True,
+    mobility=None,
     eta=0.20,
     floor_fraction=0.04,
     tolerance=1e-7,
@@ -58,6 +59,17 @@ def optimize(
     """Solve Thomson's problem and the constrained mass update alternately."""
     v = mesh.volume
     k = mesh.geometric if geometry else mesh.ordinary
+    if mobility is not None:
+        mobility = np.asarray(mobility, dtype=float)
+        if (
+            mobility.shape != k.shape
+            or not np.isfinite(mobility).all()
+            or np.any(mobility <= 0)
+        ):
+            raise ValueError(
+                "Edge mobility must be finite, positive and match the mesh edges"
+            )
+        k = k * mobility
     pi = np.asarray(pi, dtype=float)
     b = np.asarray(demand, dtype=float)
     if (
