@@ -84,3 +84,12 @@ pending such evidence. Claims must be evaluated against tuned
 ordinary Langevin, zero-field auxiliaries and an equally informed GLE, with
 independent selection/confirmation and all calibration/analysis costs. See
 [the developer design](../gmd.md) for equations, prior art and host lifecycle gaps.
+
+## Reference scope clarification
+
+The C++ spring force assumes a diagonal CV Jacobian, as used by the built-in
+models. The local FNV-1a configuration digest guards checkpoint mismatches;
+SHA256 receipts separately identify provenance. See the isolated
+[M2 thermostat reference](../gmd-reference-m2/README.md) for generalized
+canonical GLE/friction and statistical qualification. V2 inputs and source
+remain unchanged.
