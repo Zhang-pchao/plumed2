@@ -1,9 +1,10 @@
-# GMD: nonreversible auxiliary sampling
+# GMD equilibrium sampling references
 
 ## Status and scope
 
-This branch records the design of a same-temperature auxiliary-variable
-nonreversible sampler for classical equilibrium molecular simulation.
+This branch records synthetic sampler references for classical equilibrium
+molecular simulation, beginning with a same-temperature nonreversible auxiliary
+construction.
 **A standalone classical numerical reference is available; no native GMD Action
 or qualified acceleration result is available.**
 
@@ -26,7 +27,17 @@ Source progress is on `feat/gmd`. Site configuration, models, trajectories and
 case-specific scientific evidence are intentionally maintained outside this
 portable developer note.
 
-## Mathematical starting point
+## Additional isolated references
+
+The [canonical thermostat reference](gmd-reference-m2/README.md) and the
+[Metropolized finite-proposal reference](gmd-reference-m3/README.md) have their
+own numerical and sampling contracts. The latter uses reversible Hamiltonian
+softening proposals with an exact-target acceptance correction. It is an
+HMC/NCMC-family comparison, not a new gauge algorithm or a native integration.
+All remain synthetic developer references. The B0 equations below describe the
+historical auxiliary route and must not be applied to the later proposal map.
+
+## Historical B0 mathematical starting point
 
 For physical positions and momenta \(q,p\), real CVs \(s=\xi(q)\), auxiliary
 coordinates and momenta \(z,r\), and \(\beta=(k_BT)^{-1}\), define
