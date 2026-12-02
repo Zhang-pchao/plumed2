@@ -4,10 +4,19 @@
 
 This branch records the design of a same-temperature auxiliary-variable
 nonreversible sampler for classical equilibrium molecular simulation.
-**No GMD Action or acceleration result is implemented by this document.**
+**A standalone classical numerical reference is available; no native GMD Action
+or qualified acceleration result is available.**
 
-The initial route, B0, keeps a frozen scalar sampling bias on real collective
-variables and perturbs only harmonically coupled auxiliary dynamics.
+The [reference source and tests](gmd-reference/README.md) cover force derivatives,
+full discrete covariance, physical lag covariance, hidden-coordinate isolation
+and restart identity. They are deliberately separate from a native module.
+Native integration remains conditional on a confirmed atomic-estimator benefit.
+
+The initial route, B0, perturbs harmonically coupled auxiliary dynamics and
+admits either no scalar bias (GMD-I) or a frozen compatible scalar bias on real
+collective variables (GMD-II). GMD is an independent sampling proposal; OPES is
+an optional bias partner and practical baseline. Joint adaptive optimization
+(GMD-III) is deferred.
 The objective is lower total cost at a prescribed error for atomic equilibrium
 observables. Physical reaction rates and path timing are outside this scope.
 
@@ -77,6 +86,25 @@ eigenvalues; do not conceal instability by arbitrary clipping.
 Exactness of this conditional step does not establish exact sampling by its
 composition with an approximate atomic integrator. Full timestep convergence
 and host call ordering are independent acceptance gates.
+
+## Qualified reference boundary
+
+The reference implements both U(h/2)-P(h)-U(h/2) and the cyclic U(h)-P(h)
+schedule. Adjacent fixed-q auxiliary updates compose by the OU semigroup.
+With conditional-equilibrium auxiliary initialization the atomic path law
+agrees, while stored auxiliary phase differs. Checkpoints explicitly distinguish
+`committed` and `post_atomic`; force-only evaluation advances no RNG state.
+
+The current host post-force callback is not evidence of two independent
+auxiliary half-step hooks. A native implementation must qualify the split it
+actually executes, including host thermostat and restart phase. This prototype
+uses standalone same-build state serialization solely to audit the equations;
+a future PLUMED Action must reuse the existing state machinery below.
+
+A passed numerical reference is not evidence of lower cost at target error.
+Finite-horizon cost/error scores can screen a candidate, but a speedup claim
+requires nonlinear timestep resolution and predeclared time-to-precision
+checkpoints with independent replicas and censored outcomes.
 
 ## Implementation plan
 
