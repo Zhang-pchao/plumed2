@@ -36,8 +36,12 @@ log(abs(det(M))) and the transformed Gaussian quadratic at EACH endpoint.
 A deterministic endpoint-local M=I fallback is part of the proposal when its
 determinant is nonfinite or has magnitude below1e-6, or an entry exceeds1e6.
 It appears identically in proposal generation and density evaluation.
-Nonfinite full proposals are counted and rejected; a benchmark arm with such
-failures is not treated as numerically qualified.
+Nonfinite point/gradient states, NaN log ratios and positive-infinite log ratios
+remain conservatively unqualified. A negative-infinite log ratio from a valid
+state represents zero acceptance and is counted separately as
+zero_log_acceptance_rejections. It rejects with the same RNG consumption and
+sign flip; it must not be confused with an invalid proposal. This distinction
+matters for calibration eligibility, while leaving the transition path unchanged.
 
 Methods:0 MALA;1 explicit-current GMALA;2 variable-mobility MALA;3 HMC;
 4 BAOAB Langevin;5 local-linearized GMALA;6 local-linearized MALA.
@@ -62,6 +66,7 @@ No package installation is performed. Use fresh output directories.
     python qualify.py validation-basic
     python linearized_checks.py validation-linearized
     python contract_checks.py validation-statistics
+    python infinity_checks.py validation-logratio
 
 Checks cover independent derivatives/proposal densities, skew balance and
 intentionally wrong controls, exact harmonic covariance/acceptance, HMC inverse
@@ -73,10 +78,11 @@ boxes, atom ordering, constraints, MPI, virials, molecules or a native engine.
 
     ./sampler CONFIG OUTPUT CHECKPOINT [STOP_CYCLE [RESTART]]
 
-core.configure writes GMD_M4_V1 configs. GMD_M4_STATE_V2 checkpoints serialize
-q/p, sign, counters, two RNG engines, Gaussian cache, partial weighted sums and
+core.configure writes GMD_M4_V1 configs. GMD_M4_STATE_V3 checkpoints serialize
+q/p, sign, counters (including zero-log-acceptance rejections), two RNG engines, Gaussian cache, partial weighted sums and
 previous region identity. Same-build exact replay is required; cross-compiler
-bit identity is not promised. FNV is a mismatch guard; external SHA256 supplies
+bit identity is not promised. Historical V2 checkpoints require their retained
+original executable; V3 includes the new counter. FNV is a mismatch guard; external SHA256 supplies
 provenance. Outputs are never silently overwritten.
 
 OUTPUT is a native-endian float64 diagnostic trace with six columns:

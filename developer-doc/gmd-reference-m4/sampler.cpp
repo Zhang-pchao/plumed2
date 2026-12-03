@@ -28,7 +28,7 @@ struct State {
   Vec q{},p{};
   int sign=1,previous_region=-1;
   std::array<double,13> sums{};
-  uint64_t step=0,forces=0,accepted=0,invalid=0;
+  uint64_t step=0,forces=0,accepted=0,invalid=0,zero_log_acceptance=0;
   std::mt19937_64 noise,decisions;
   std::normal_distribution<double> normal;
 };
@@ -177,6 +177,18 @@ static void verlet(Vec& q,Vec& p,Point& a,const Config& c,uint64_t& calls) {
     p[j]-=.5*c.h*s*a.grad[j];
   }
 }
+// Negative infinity is a zero acceptance probability, not an invalid state.
+// Positive infinity and NaN remain conservatively unqualified. RNG draw order is unchanged.
+static bool qualify_log_ratio(State& s,bool ok,double lr) {
+  if(!ok||std::isnan(lr)||lr==std::numeric_limits<double>::infinity()) {
+    ++s.invalid;
+    return false;
+  }
+  if(lr==-std::numeric_limits<double>::infinity()) {
+    ++s.zero_log_acceptance;
+  }
+  return true;
+}
 static bool advance(State& s,Point& a,const Config& c) {
   Vec q=s.q,p=s.p;
   Point y;
@@ -236,10 +248,7 @@ static bool advance(State& s,Point& a,const Config& c) {
       lr=-(1-c.eta)*(y.u-a.u)+logq(s.q,q,y,-s.sign,c)-logq(q,s.q,a,s.sign,c);
     }
   }
-  if(!ok||!std::isfinite(lr)) {
-    ++s.invalid;
-    ok=false;
-  }
+  ok=qualify_log_ratio(s,ok,lr);
   double u=uniform(s.decisions);
   bool accepted=ok&&std::log(u)<lr;
   if(accepted) {
@@ -271,8 +280,8 @@ static void save(const State& s,const Config& c,const std::string& path) {
     throw std::runtime_error("checkpoint exists");
   }
   std::ofstream o(tmp);
-  o<<std::setprecision(17)<<"GMD_M4_STATE_V2 "<<c.hash<<' '<<s.step<<' '<<s.forces<<' '
-   <<s.accepted<<' '<<s.invalid<<' '<<s.sign<<'\n';
+  o<<std::setprecision(17)<<"GMD_M4_STATE_V3 "<<c.hash<<' '<<s.step<<' '<<s.forces<<' '
+   <<s.accepted<<' '<<s.invalid<<' '<<s.zero_log_acceptance<<' '<<s.sign<<'\n';
   for(Vec v: {
         s.q,s.p
       })
@@ -294,7 +303,7 @@ static State restore(const Config& c,const std::string& path) {
   std::ifstream in(path);
   std::string tag,extra;
   uint64_t hash=0;
-  in>>tag>>hash>>s.step>>s.forces>>s.accepted>>s.invalid>>s.sign;
+  in>>tag>>hash>>s.step>>s.forces>>s.accepted>>s.invalid>>s.zero_log_acceptance>>s.sign;
   for(Vec* v: {
         &s.q,&s.p
       })
@@ -306,7 +315,7 @@ static State restore(const Config& c,const std::string& path) {
     in>>z;
   }
   in>>s.noise>>s.decisions>>s.normal;
-  if(!in||(in>>extra)||tag!="GMD_M4_STATE_V2"||hash!=c.hash||s.step>c.cycles||
+  if(!in||(in>>extra)||tag!="GMD_M4_STATE_V3"||hash!=c.hash||s.step>c.cycles||
       !finite(s.q)||!finite(s.p)||(s.sign!=1&&s.sign!=-1)) {
     throw std::runtime_error("checkpoint mismatch/truncation");
   }
@@ -315,6 +324,18 @@ static State restore(const Config& c,const std::string& path) {
 int main(int argc,char** argv) {
   try {
     std::cout<<std::setprecision(17);
+    if(argc==5 && std::string(argv[1])=="--acceptance") {
+      double lr=std::stod(argv[2]),u=std::stod(argv[3]);
+      bool input_ok=std::stoi(argv[4])!=0;
+      if(!std::isfinite(u)||u<0||u>=1) {
+        throw std::runtime_error("uniform domain");
+      }
+      State s;
+      bool ok=qualify_log_ratio(s,input_ok,lr);
+      std::cout<<(ok&&std::log(u)<lr)<<' '<<s.invalid<<' '<<s.zero_log_acceptance<<'\n';
+      return 0;
+    }
+
     if(argc>=2 && std::string(argv[1])=="--point") {
       if(argc!=5) {
         throw std::runtime_error("point CONFIG x y");
@@ -369,7 +390,7 @@ int main(int argc,char** argv) {
     if(!valid(a)) {
       throw std::runtime_error("invalid initial state");
     }
-    uint64_t start=s.step,f0=s.forces,prod=0,acc0=s.accepted,inv0=s.invalid,frames=0;
+    uint64_t start=s.step,f0=s.forces,prod=0,acc0=s.accepted,inv0=s.invalid,z0=s.zero_log_acceptance,frames=0;
     std::ofstream out,moments;
     uint64_t block=std::max(uint64_t(1),(c.cycles-c.burn)/1024);
     if(output) {
@@ -433,7 +454,7 @@ int main(int argc,char** argv) {
     }
     save(s,c,argv[3]);
     std::cout<<"{\"cycles\":"<<s.step-start<<",\"forces\":"<<s.forces-f0<<",\"cache_forces\":1,\"production_forces\":"<<prod
-             <<",\"accepted\":"<<s.accepted-acc0<<",\"invalid\":"<<s.invalid-inv0<<",\"frames\":"<<frames
+             <<",\"accepted\":"<<s.accepted-acc0<<",\"invalid\":"<<s.invalid-inv0<<",\"zero_log_acceptance_rejections\":"<<s.zero_log_acceptance-z0<<",\"frames\":"<<frames
              <<",\"cpu_seconds\":"<<end-t<<",\"production_cpu_seconds\":"<<(pt?end-pt:0)<<"}\n";
     return 0;
   } catch(const std::exception& e) {
