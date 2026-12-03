@@ -127,3 +127,14 @@ benefit from a single favorable observable, failed support or a weak comparator.
 
 This delivery makes no novelty, physical-rate, practical-speedup or upstream
 PLUMED integration claim. Public examples contain only synthetic inputs.
+
+## Scope of the archived comparison adapter
+
+The frozen `summarize.py` policy reports composite force-work and production
+CPU-plus-analysis ratios. Its individual-observable guard is expressed in
+force-work units; it does not also emit the corresponding individual-observable
+CPU guard. A positive total-cost qualification therefore additionally requires
+that explicit CPU safeguard, together with target precision, support and window
+checks. Do not treat its `practical_gate` alone as a general deployment certificate.
+Numerical qualification establishes the tested contracts, not scientific benefit
+or a claim of novelty, molecular transfer, or physical kinetic rates.
