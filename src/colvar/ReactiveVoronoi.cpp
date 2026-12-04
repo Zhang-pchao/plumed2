@@ -264,6 +264,7 @@ protected:
   std::vector<unsigned> certificateOwner_;
   std::vector<double> certificateMargin_;
   unsigned long certificateRebuilds_=0, certificateHits_=0;
+  unsigned long certificateSingletons_=0, certificateNormalizations_=0;
   Assignment computeCertifiedAssignment();
   double neighborCutoff_;
   double neighborSkin_;
@@ -790,8 +791,8 @@ void SoftVoronoiBase::saveNeighborListReference() {
 
 SoftVoronoiBase::~SoftVoronoiBase() {
   if(certified_) {
-    log.printf("  reactive Voronoi certificates %s: rebuilds=%lu certified_columns=%lu\n",
-               getLabel().c_str(),certificateRebuilds_,certificateHits_);
+    log.printf("  reactive Voronoi certificates %s: rebuilds=%lu certified_columns=%lu singleton_columns=%lu normalized_columns=%lu\n",
+               getLabel().c_str(),certificateRebuilds_,certificateHits_,certificateSingletons_,certificateNormalizations_);
     log.printf("  reactive Voronoi coverage %s: local_columns=%lu full_fallbacks=%lu geometry_pairs=%lu\n",
                getLabel().c_str(),localColumns_,fullFallbacks_,certificatePairs_);
   }
@@ -1266,6 +1267,14 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
     column.erase(std::remove_if(column.begin(),column.end(),[&](const PairData& pair) {
       return pair.score-maximum<=-2.0;
     }),column.end());
+    if(column.size()==1) {
+      // All other shifted scores are <= -2, so this column is exactly one-hot.
+      // The assignment Jacobian is zero; retain occupancy but no derivative pair.
+      result.occupancy[column.front().center]+=1.0;
+      ++certificateSingletons_;
+      continue;
+    }
+    ++certificateNormalizations_;
     double lower=-2.0, upper=0.0;
     for(unsigned iteration=0; iteration<64; ++iteration) {
       const double threshold=0.5*(lower+upper);
