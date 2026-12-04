@@ -1118,13 +1118,35 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
     }
     return cell;
   };
+  // Ordinary dense liquids use contiguous head/next lists. Sparse boxes
+  // retain hashed storage, so empty volume can never force a large allocation.
+  const std::uint64_t numberOfCells=static_cast<std::uint64_t>(cellCounts[0])*
+                                    cellCounts[1]*cellCounts[2];
+  const bool useDense=useLocal && pbc_ && numberOfCells<=8ULL*centers_.size();
+  const unsigned missing=std::numeric_limits<unsigned>::max();
+  std::vector<unsigned> denseHeads, denseNext;
+  const auto cellIndex=[&](const Cell& cell) {
+    return (static_cast<std::size_t>(cell[0])*cellCounts[1]+cell[1])*cellCounts[2]+cell[2];
+  };
   if(useLocal) {
-    cells.reserve(centers_.size());
+    if(useDense) {
+      denseHeads.assign(static_cast<std::size_t>(numberOfCells),missing);
+      denseNext.resize(centers_.size());
+    } else {
+      cells.reserve(centers_.size());
+    }
     for(unsigned i=0; i<centers_.size(); ++i) {
-      cells[locate(positions[i])].push_back(i);
+      const auto cell=locate(positions[i]);
       if(!useLocal) {
         cells.clear();
         break;
+      }
+      if(useDense) {
+        const auto index=cellIndex(cell);
+        denseNext[i]=denseHeads[index];
+        denseHeads[index]=i;
+      } else {
+        cells[cell].push_back(i);
       }
     }
   }
@@ -1135,22 +1157,37 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
       const Cell home=locate(positions[centers_.size()+j]);
       if(useLocal) {
         std::vector<unsigned> candidates;
-        std::set<Cell> visited;
-        for(int dx=-1; dx<=1; ++dx) {
-          for(int dy=-1; dy<=1; ++dy) {
-            for(int dz=-1; dz<=1; ++dz) {
-              Cell cell= {{home[0]+dx,home[1]+dy,home[2]+dz}};
-              if(pbc_) {
-                for(unsigned axis=0; axis<3; ++axis) {
-                  cell[axis]=(cell[axis]+cellCounts[axis])%cellCounts[axis];
+        candidates.reserve(64);
+        std::array<std::array<int,3>,3> axisCells{};
+        std::array<unsigned,3> axisCounts{};
+        for(unsigned axis=0; axis<3; ++axis) {
+          for(int offset=-1; offset<=1; ++offset) {
+            int index=home[axis]+offset;
+            if(pbc_) {
+              index=(index+cellCounts[axis])%cellCounts[axis];
+            }
+            bool found=false;
+            for(unsigned k=0; k<axisCounts[axis]; ++k) {
+              found=found || axisCells[axis][k]==index;
+            }
+            if(!found) {
+              axisCells[axis][axisCounts[axis]++]=index;
+            }
+          }
+        }
+        for(unsigned dx=0; dx<axisCounts[0]; ++dx) {
+          for(unsigned dy=0; dy<axisCounts[1]; ++dy) {
+            for(unsigned dz=0; dz<axisCounts[2]; ++dz) {
+              const Cell cell= {{axisCells[0][dx],axisCells[1][dy],axisCells[2][dz]}};
+              if(useDense) {
+                for(unsigned i=denseHeads[cellIndex(cell)]; i!=missing; i=denseNext[i]) {
+                  candidates.push_back(i);
                 }
-              }
-              if(!visited.insert(cell).second) {
-                continue;
-              }
-              const auto found=cells.find(cell);
-              if(found!=cells.end()) {
-                candidates.insert(candidates.end(),found->second.begin(),found->second.end());
+              } else {
+                const auto found=cells.find(cell);
+                if(found!=cells.end()) {
+                  candidates.insert(candidates.end(),found->second.begin(),found->second.end());
+                }
               }
             }
           }
@@ -1158,6 +1195,7 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
         // Keep the complete-reference summation order, independent of cells.
         std::sort(candidates.begin(),candidates.end());
         double nearest=std::numeric_limits<double>::infinity();
+        column.reserve(candidates.size());
         for(const unsigned i: candidates) {
           column.push_back(pairGeometry(i,j));
           nearest=std::min(nearest,column.back().length);
