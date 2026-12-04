@@ -57,3 +57,63 @@ sensitivities, coordinate derivatives and virial. Small groups use the host pair
 and direct position terms run on the CPU. PLUMED receives the positions
 and returns the forces through host memory, so each step pays for a round trip of the data: for small selections the CPU
 backend can be faster. Choose the backend with matched numerical checks and timings of the actual workload.
+
+## Experimental KSV Entmax15 backend
+
+The same actions also accept `ASSIGNMENT=ENTMAX15 SCORE=LINEAR BACKEND=CUDA`.
+This is an explicit experimental choice: neither the default assignment nor the
+default backend changes. `CERTIFIED CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS=3`
+enables exact candidate coverage and temporal reuse (lengths in the action's units).
+`CERTIFICATE_BLOCK_LENGTH=3` additionally enables two-level block certificates;
+zero, the default, retains individual certificates.
+
+The GPU evaluates the Entmax threshold and compact support, occupancies,
+derivative-support flags, block/per-assigned-atom certificates, and contracted
+coordinate/box derivatives in double precision. Pair reduction receives compact
+active center groups; its existing size threshold decides between CPU and GPU.
+An active center has a nonzero defect **or** a nonzero assignment derivative
+support. Ignoring the second condition is not valid.
+
+The host maintains epoch cell lists and monitors displacement each evaluation.
+For an epoch radius R and maximum per-atom displacement s, a local list is used
+only if r_min + 2/kappa + 4s + guard < R. Otherwise that column uses all centers.
+Lists are sorted by center index; reverse incidence is sorted by assigned index.
+Storage is proportional to the candidate incidence, which can become quadratic
+on full fallback. Box changes or displacement beyond the skin rebuild the epoch.
+Block membership is fixed within an epoch, so crossing a block boundary is safe.
+No future-time event queue, fixed reaction region, weight tolerance, or
+approximate force caching is used.
+
+Within an epoch, singleton reuse requires a positive distance-gap margin greater
+than twice the sum of center and assigned displacement bounds, with a rounding
+guard. A separate separation bound prevents reuse across invalid coincident
+geometry. Failed blocks descend to per-column tests and exact current support
+evaluation. Active columns always recompute current weights and derivatives.
+
+Noncertified CUDA Entmax is a complete-reference path and rebuilds topology each
+evaluation; it is intended for qualification, not performance.
+The current GPU path supports one MPI rank and orthorhombic PBC or NOPBC.
+Gaussian scores remain CPU-only. NLIST is not accepted with Entmax: use the
+certified coverage mechanism instead of a hard-cutoff probability map.
+
+Entmax changes the observable relative to Softmax and can have exact
+zero-gradient regions. Backend agreement does not establish sampling quality.
+In particular, a larger kappa can increase sparsity while removing bias-force
+response. Benchmark the full MD workload and validate physical state coverage.
+
+### Displacement-budget events (optional)
+
+Add CERTIFICATE_EVENTS with CERTIFIED to use the same exact event scheduler
+on CPU and CUDA. Each epoch assigns a displacement budget
+min((gap_margin-guard)/4, (owner_separation-guard-epsilon)/2).
+A fully certifiable spatial block shares its minimum budget; mixed blocks descend
+to individual events. Events are sorted once. The maximum observed epoch
+displacement is monotone, and expired columns stay in a compact active work list
+until the next epoch. GPU expensive assignment work is launched only for that list.
+Frozen columns retain exact integer occupancies and zero assignment derivatives.
+
+This is a queue in observed-displacement space, not a prediction of future MD
+time. O(N) coordinate validity and displacement monitoring, occupancy gathering,
+and output transfer remain. It does not imply that the whole MD step touches
+only a reaction region. The option is experimental and disabled by default;
+compare against the independent full-reference and per-column paths.

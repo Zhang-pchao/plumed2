@@ -21,6 +21,7 @@
 ++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++ */
 #include "Colvar.h"
 #include "ReactiveVoronoiBackend.h"
+#include "ReactiveVoronoiCertificateEvents.h"
 #include "core/ActionRegister.h"
 #include "core/ActionSet.h"
 #include "core/PlumedMain.h"
@@ -256,7 +257,9 @@ protected:
   double kappa_;
   std::string score_="LINEAR", assignmentMethod_="SOFTMAX";
   double sigma_=0.0;
-  bool certified_=false;
+  bool certified_=false, certificateEvents_=false;
+  ReactiveVoronoiCertificateEvents events_;
+  double eventsGuard_=0;
   double certificateSkin_=0.0, certificateRadius_=0.0, certificateBlockLength_=0.0;
   struct CertificateBlock {
     std::vector<unsigned> columns;
@@ -322,7 +325,8 @@ void SoftVoronoiBase::registerCommonKeywords(Keywords& keys) {
   keys.add("compulsory","ASSIGNMENT","SOFTMAX","Probability map: SOFTMAX or ENTMAX15");
   keys.add("optional","CERTIFICATE_BLOCK_LENGTH","Positive spatial block length for two-level saturation certificates; zero disables; requires CERTIFIED");
   keys.add("optional","CERTIFICATE_RADIUS","Initial local support radius in length units; zero (default) scans all centers; requires CERTIFIED");
-  keys.addFlag("CERTIFIED",false,"Use exact saturation certificates for CPU LINEAR ENTMAX15 assignments");
+  keys.addFlag("CERTIFICATE_EVENTS",false,"Use observed-displacement expiry events for exact certificates; requires CERTIFIED");
+  keys.addFlag("CERTIFIED",false,"Use exact saturation certificates for LINEAR ENTMAX15 assignments");
   keys.add("optional","CERTIFICATE_SKIN","Positive maximum displacement before certificate rebuild, in length units; requires CERTIFIED");
   keys.add("optional","SIGMA","Positive Gaussian width in length units; required for SCORE=GAUSSIAN");
   keys.add("compulsory","REFERENCE",
@@ -538,6 +542,10 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
   parse("KAPPA",kappa_);
   parse("SIGMA",sigma_);
   parseFlag("CERTIFIED",certified_);
+  parseFlag("CERTIFICATE_EVENTS",certificateEvents_);
+  if(certificateEvents_ && !certified_) {
+    error("CERTIFICATE_EVENTS requires CERTIFIED");
+  }
   parse("CERTIFICATE_SKIN",certificateSkin_);
   parse("CERTIFICATE_RADIUS",certificateRadius_);
   parse("CERTIFICATE_BLOCK_LENGTH",certificateBlockLength_);
@@ -555,7 +563,7 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
   }
   if(certified_) {
     if(assignmentMethod_!="ENTMAX15" || score_!="LINEAR") {
-      error("CERTIFIED requires ASSIGNMENT=ENTMAX15 SCORE=LINEAR BACKEND=CPU");
+      error("CERTIFIED requires ASSIGNMENT=ENTMAX15 SCORE=LINEAR");
     }
     if(!std::isfinite(certificateSkin_) || certificateSkin_<=0.0) {
       error("CERTIFICATE_SKIN must be finite and positive with CERTIFIED");
@@ -585,9 +593,6 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
   broadcastOrCheck(reference_,centers_.size(),"REFERENCE");
 
   parse("BACKEND",backend_);
-  if(certified_ && backend_!="CPU") {
-    error("CERTIFIED requires BACKEND=CPU");
-  }
   std::transform(backend_.begin(),backend_.end(),backend_.begin(),
   [](const char value) {
     return static_cast<char>(std::toupper(static_cast<unsigned char>(value)));
@@ -699,6 +704,7 @@ void SoftVoronoiBase::finishSetup(const std::string& displayName) {
           other->certificateSkin_==certificateSkin_ &&
           other->certificateRadius_==certificateRadius_ &&
           other->certificateBlockLength_==certificateBlockLength_ &&
+          other->certificateEvents_==certificateEvents_ &&
           std::tie(other->neighborCutoff_,other->neighborSkin_)==
           std::tie(neighborCutoff_,neighborSkin_) &&
           (certified_ || other->neighborList_->getStride()==neighborList_->getStride()) &&
@@ -809,7 +815,20 @@ void SoftVoronoiBase::saveNeighborListReference() {
 }
 
 SoftVoronoiBase::~SoftVoronoiBase() {
-  if(certified_) {
+  auto backend=independentCuda_;
+  if(shared_) {
+    const auto context=shared_->cuda.find(kappa_);
+    if(context!=shared_->cuda.end()) {
+      backend=context->second;
+    }
+  }
+  if(auto* entmax=dynamic_cast<ReactiveVoronoiEntmaxBackend*>(backend.get())) {
+    log.printf("  reactive Voronoi CUDA Entmax %s: %s\n",getLabel().c_str(),entmax->statistics().c_str());
+  }
+  if(certificateEvents_ && !backend) {
+    log.printf("  reactive Voronoi displacement events %s: expired=%lu\n",getLabel().c_str(),events_.expired());
+  }
+  if(certified_ && !backend) {
     log.printf("  reactive Voronoi blocks %s: checks=%lu hits=%lu columns=%lu\n",
                getLabel().c_str(),blockChecks_,blockHits_,blockColumns_);
     log.printf("  reactive Voronoi certificates %s: rebuilds=%lu certified_columns=%lu singleton_columns=%lu normalized_columns=%lu\n",
@@ -944,7 +963,7 @@ std::shared_ptr<ReactiveVoronoiBackend> SoftVoronoiBase::cudaContext() {
     return nullptr;
   }
   std::string unsupported;
-  if(score_!="LINEAR" || assignmentMethod_!="SOFTMAX") {
+  if(score_!="LINEAR") {
     unsupported="SCORE/ASSIGNMENT combination; use BACKEND=CPU for the experimental definitions";
   } else if(comm.Get_size()!=1) {
     unsupported="multiple MPI ranks";
@@ -981,10 +1000,10 @@ std::shared_ptr<ReactiveVoronoiBackend> SoftVoronoiBase::cudaContext() {
     try {
       const auto& images=plumed.getLoadedLibraryHandles();
       const auto& registry=reactiveVoronoiBackendRegister();
-      if(!registry.check(images,"CUDA")) {
+      if(!registry.check(images,assignmentMethod_=="ENTMAX15" ? "CUDA_ENTMAX15" : "CUDA")) {
         throw std::runtime_error("No CUDA Voronoi backend is available: it is in the gpu_voronoi module (--enable-modules=+gpu_voronoi, or the extension).");
       }
-      const auto create=registry.get(images,"CUDA");
+      const auto create=registry.get(images,assignmentMethod_=="ENTMAX15" ? "CUDA_ENTMAX15" : "CUDA");
       context=create(centers_.size(),assigned_.size(),plumed.getGpuDeviceId());
     } catch(const std::exception& failure) {
       if(backend_=="CUDA") {
@@ -996,7 +1015,9 @@ std::shared_ptr<ReactiveVoronoiBackend> SoftVoronoiBase::cudaContext() {
     }
   }
   const std::string device="device "+std::to_string(context->device());
-  logBackend("CUDA",device+(neighborCutoff_>0 ? "; NLIST assignment and assignment derivatives" :
+  logBackend("CUDA",device+(assignmentMethod_=="ENTMAX15" ?
+                            "; Entmax15 assignment and derivatives; host epoch topology/monitor" :
+                            neighborCutoff_>0 ? "; NLIST assignment and assignment derivatives" :
                             "; assignment and assignment derivatives"));
   return context;
 }
@@ -1059,7 +1080,8 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
   const auto displacement=[&](const Vector& first, const Vector& second) {
     return pbc_ ? pbcDistance(first,second) : delta(first,second);
   };
-  bool rebuild=certificatePositions_.size()!=positions.size();
+  bool rebuild=certificatePositions_.size()!=positions.size() ||
+               (certificateEvents_ && guard>eventsGuard_);
   if(pbc_ && !rebuild) {
     for(unsigned axis=0; axis<3; ++axis) {
       for(unsigned other=0; other<3; ++other) {
@@ -1301,14 +1323,25 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
         block.owners.assign(counts.begin(),counts.end());
       }
     }
+    if(certificateEvents_) {
+      std::vector<std::vector<unsigned>> blocks;
+      for(const auto& block:certificateBlocks_) {
+        blocks.push_back(block.columns);
+      }
+      eventsGuard_=2*guard;
+      events_.reset(certificateMargin_,ownerSeparation,blocks,eventsGuard_);
+    }
     std::fill(movement.begin(),movement.end(),0.0);
     maxCenterMovement=0.0;
     ++certificateRebuilds_;
   }
   Assignment result;
   result.occupancy.assign(centers_.size(),0.0);
+  if(certificateEvents_) {
+    events_.advance(*std::max_element(movement.begin(),movement.end()));
+  }
   std::vector<bool> acceptedBlocks(certificateBlocks_.size(),false);
-  for(unsigned b=0; b<certificateBlocks_.size(); ++b) {
+  for(unsigned b=0; !certificateEvents_ && b<certificateBlocks_.size(); ++b) {
     const auto& block=certificateBlocks_[b];
     double maxAssignedMovement=0.0;
     for(const unsigned j: block.columns) {
@@ -1328,6 +1361,11 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
     }
   }
   for(unsigned j=0; j<assigned_.size(); ++j) {
+    if(certificateEvents_ && !events_.dirty(j)) {
+      result.occupancy[certificateOwner_[j]]+=1;
+      ++certificateHits_;
+      continue;
+    }
     if(!acceptedBlocks.empty() && acceptedBlocks[certificateBlockIndex_[j]]) {
       continue;
     }
@@ -1391,12 +1429,12 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeAssignment(const bool wait) 
   if(!context && !wait) {
     return Assignment();
   }
-  if(certified_) {
+  if(certified_ && !context) {
     return computeCertifiedAssignment();
   }
   auto& neighbors=shared_ ? shared_->cudaNeighbors : independentCudaNeighbors_;
   // CPU and CUDA use the same rebuild and safe-skin criteria.
-  if(neighborList_->getStride()>0 && !(shared_ && shared_->valid) &&
+  if(neighborList_ && neighborList_->getStride()>0 && !(shared_ && shared_->valid) &&
       (invalidateList_ || isGeometryTrial() || neighborListNeedsUpdate())) {
     // The action that first created the list may be inactive on this step.
     neighborList_->update(getPositions(),getPbc());
@@ -1418,7 +1456,15 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeAssignment(const bool wait) 
       packCudaNeighbors(neighbors);
     }
     callBackend([&]() {
-      if(neighborCutoff_>0) {
+      if(assignmentMethod_=="ENTMAX15") {
+        auto* entmax=dynamic_cast<ReactiveVoronoiEntmaxBackend*>(context.get());
+        if(!entmax) {
+          error("CUDA backend lacks the Entmax15 capability");
+        }
+        entmax->forwardEntmax(positions.data(),getPbc(),pbc_,kappa_,
+                              certified_ ? certificateSkin_ : 0.0,
+                              certificateRadius_,certificateBlockLength_,certificateEvents_);
+      } else if(neighborCutoff_>0) {
         const double cutoff=filterCandidatePairs_ ? neighborCutoff_ :
                             std::numeric_limits<double>::infinity();
         context->forwardNeighbors(positions.data(),getPbc(),pbc_,kappa_,
@@ -2169,7 +2215,7 @@ demonstrates a useful speed/accuracy tradeoff for the target system.
 
 ## Exact saturated-assignment certificates
 
-`CERTIFIED CERTIFICATE_SKIN=...` is an experimental CPU optimization for
+`CERTIFIED CERTIFICATE_SKIN=...` is an experimental exact optimization for
 `SCORE=LINEAR ASSIGNMENT=ENTMAX15`, with complete candidate coverage and a
 single MPI rank. The skin is a positive length. Orthorhombic PBC and NOPBC
 are supported; changing any box element rebuilds the certificate epoch.
@@ -2213,6 +2259,13 @@ Block membership stays fixed until the epoch is rebuilt, including when atoms
 cross bin or periodic boundaries. A changed box invalidates the epoch.
 Zero (the default) disables block grouping. Block length is in current units.
 
+CERTIFICATE_EVENTS optionally schedules certificate expiry by the monotone
+maximum observed displacement since the epoch. Blocks with a positive joint
+budget expire together; mixed blocks use individual budgets. Expired columns
+remain in the active list until rebuild. This is an exact observed-displacement
+queue, not a future-time prediction. See the GPU module for its budget formula.
+The option is supported by CPU and CUDA and is disabled by default.
+
 ## Experimental assignment definitions
 
 The default `SCORE=LINEAR ASSIGNMENT=SOFTMAX` preserves the existing definition.
@@ -2225,10 +2278,12 @@ assigned atom. Its Jacobian uses `u_i=sqrt(w_i)` and
 assignment derivative; this can create an unhelpful flat region for biasing.
 A parameter scan and reaction-state validation are required before sampling.
 
-The first Entmax implementation requires a single MPI rank and complete
-candidates (no NLIST). New score/probability combinations use the CPU backend;
-explicit CUDA reports an error and AUTO reports its CPU fallback. Different
-score, width or probability settings do not share cached assignments.
+Entmax requires a single MPI rank and complete candidate coverage (no NLIST).
+LINEAR Entmax15 supports CPU and the optional CUDA backend; GAUSSIAN remains
+CPU-only. For unsupported combinations, explicit CUDA reports an error and
+AUTO reports its CPU fallback. Different score, width or probability settings
+do not share cached assignments. See the [GPU module](module_gpu_voronoi.md)
+for the certified CUDA epoch coverage proof and host/device work split.
 These definitions change the CV; equality to the original Softmax is not an
 acceptance requirement. Coordinate and box derivatives must agree with the
 numerical derivative of the selected definition.
@@ -2955,20 +3010,44 @@ void VoronoiDistance::calculate() {
         activeCenters[pair.center]=true;
       }
     }
+    if(assignment.cuda) {
+      auto* entmax=dynamic_cast<ReactiveVoronoiEntmaxBackend*>(assignment.cuda.get());
+      if(!entmax) {
+        error("SPARSE_PAIR requires Entmax derivative support");
+      }
+      std::vector<unsigned> support;
+      entmax->activeCenters(support);
+      for(const unsigned center: support) {
+        activeCenters[center]=true;
+      }
+    }
   }
+  std::vector<unsigned> gpuSelection;
+  unsigned gpuFirst=0;
+  for(unsigned row=0; row<selection_.size(); ++row) {
+    if(activeCenters[selection_[row]]) {
+      gpuSelection.push_back(selection_[row]);
+      if(row<firstSize_) {
+        ++gpuFirst;
+      }
+    }
+  }
+  const bool gpuWithin=firstSize_==selection_.size();
+  const auto gpuPairs=gpuWithin ? static_cast<unsigned long long>(gpuFirst)*(gpuFirst ? gpuFirst-1 : 0)/2 :
+                      static_cast<unsigned long long>(gpuFirst)*(gpuSelection.size()-gpuFirst);
   auto* reducer=dynamic_cast<ReactiveVoronoiDistanceBackend*>(assignment.cuda.get());
   // Amortize the GPU launch and the partial results returned for each center.
   // A highly asymmetric cross group has little pair work per returned row.
   const auto minGpuPairs=1024ULL+4ULL*selection_.size();
-  if(reducer && pairCount_>=minGpuPairs) {
+  if(reducer && gpuPairs>=minGpuPairs) {
     try {
-      reducer->distanceRows(selection_,firstSize_,defect,rows_);
+      reducer->distanceRows(gpuSelection,gpuFirst,defect,rows_);
     } catch(const std::exception& failure) {
       error(std::string(failure.what())+" step="+std::to_string(getStep()));
     }
-    for(unsigned row=0; row<selection_.size(); ++row) {
+    for(unsigned row=0; row<gpuSelection.size(); ++row) {
       const auto& partial=rows_[row];
-      const unsigned center=selection_[row];
+      const unsigned center=gpuSelection[row];
       value+=partial.value;
       derivativeByDefect[center]=partial.sensitivity;
       for(unsigned i=0; i<3; ++i) {

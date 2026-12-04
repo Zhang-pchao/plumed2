@@ -1,4 +1,5 @@
 #include "plumed/wrapper/Plumed.h"
+#include "plumed/colvar/ReactiveVoronoiCertificateEvents.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -61,10 +62,23 @@ struct System {
 };
 
 int main() {
+  PLMD::colvar::ReactiveVoronoiCertificateEvents queue;
+  queue.reset({1,1,-1}, {.5,.5,.5}, {{0,1},{2}},0);
+  queue.advance(0);
+  bool eventPass=queue.active().size()==1 && queue.dirty(2) && !queue.dirty(0);
+  queue.advance(.24);
+  eventPass=eventPass && queue.active().size()==1;
+  queue.advance(.26);
+  eventPass=eventPass && queue.active().size()==3;
+  queue.advance(.01);
+  eventPass=eventPass && queue.dirty(0) && queue.dirty(1);
+  queue.reset({1,1,1}, {.5,.5,.5}, {{0,1,2}},0);
+  queue.advance(0);
+  eventPass=eventPass && queue.active().empty();
   unsigned id=0;
   double fd=0,vd=0,sharing=0;
   for(const std::string cfg: {
-        " KAPPA=2", " SCORE=GAUSSIAN SIGMA=0.5", " KAPPA=2 ASSIGNMENT=ENTMAX15", " SCORE=GAUSSIAN SIGMA=0.8 ASSIGNMENT=ENTMAX15", " KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08", " KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS=3"
+        " KAPPA=2", " SCORE=GAUSSIAN SIGMA=0.5", " KAPPA=2 ASSIGNMENT=ENTMAX15", " SCORE=GAUSSIAN SIGMA=0.8 ASSIGNMENT=ENTMAX15", " KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08", " KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS=3", " KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS=3"
       }) {
     for(const bool nopbc: {
           false,true
@@ -131,7 +145,7 @@ int main() {
           }) {
         const std::string options=" KAPPA="+sharpness+" ASSIGNMENT=ENTMAX15";
         System full(options,true,nopbc,id++);
-        System certified(options+" CERTIFIED CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS="+radius,true,nopbc,id++);
+        System certified(options+" CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS="+radius,true,nopbc,id++);
         const auto initial=full.x;
         for(unsigned frame=0; frame<80; ++frame) {
           full.x=initial;
@@ -259,7 +273,7 @@ int main() {
     }
   }
   std::cout<<"coordinate_fd "<<fd<<" strain_fd "<<vd<<" certificate_error "<<certificateError<<" sharing "<<sharing<<"\n";
-  const bool pass=std::isfinite(fd)&&std::isfinite(vd)&&fd<2e-5&&vd<2e-5&&sharing<1e-10&&certificateError<1e-10&&rejected==12&&fourierFd<2e-5&&fourierStrain<2e-5&&fourierPeriodic<1e-10&&fourierRejected==2;
+  const bool pass=eventPass&&std::isfinite(fd)&&std::isfinite(vd)&&fd<2e-5&&vd<2e-5&&sharing<1e-10&&certificateError<1e-10&&rejected==12&&fourierFd<2e-5&&fourierStrain<2e-5&&fourierPeriodic<1e-10&&fourierRejected==2;
   std::ofstream out("output");
   out<<(pass ? "PASS" : "FAIL")<<" sparse definitions, mixed caches and derivatives\n";
   return pass ? 0 : 1;
