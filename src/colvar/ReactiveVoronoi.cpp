@@ -257,7 +257,17 @@ protected:
   std::string score_="LINEAR", assignmentMethod_="SOFTMAX";
   double sigma_=0.0;
   bool certified_=false;
-  double certificateSkin_=0.0, certificateRadius_=0.0;
+  double certificateSkin_=0.0, certificateRadius_=0.0, certificateBlockLength_=0.0;
+  struct CertificateBlock {
+    std::vector<unsigned> columns;
+    std::vector<std::pair<unsigned,unsigned>> owners;
+    double margin=std::numeric_limits<double>::infinity();
+    double separation=std::numeric_limits<double>::infinity();
+  };
+  std::vector<CertificateBlock> certificateBlocks_;
+  std::vector<unsigned> certificateBlockIndex_;
+  unsigned long blockChecks_=0, blockHits_=0, blockColumns_=0;
+
   unsigned long localColumns_=0, fullFallbacks_=0, certificatePairs_=0;
   std::vector<Vector> certificatePositions_;
   Tensor certificateBox_;
@@ -310,6 +320,7 @@ void SoftVoronoiBase::registerCommonKeywords(Keywords& keys) {
   keys.add("optional","KAPPA","Positive sharpness in inverse length units; required for SCORE=LINEAR");
   keys.add("compulsory","SCORE","LINEAR","Distance score: LINEAR or GAUSSIAN");
   keys.add("compulsory","ASSIGNMENT","SOFTMAX","Probability map: SOFTMAX or ENTMAX15");
+  keys.add("optional","CERTIFICATE_BLOCK_LENGTH","Positive spatial block length for two-level saturation certificates; zero disables; requires CERTIFIED");
   keys.add("optional","CERTIFICATE_RADIUS","Initial local support radius in length units; zero (default) scans all centers; requires CERTIFIED");
   keys.addFlag("CERTIFIED",false,"Use exact saturation certificates for CPU LINEAR ENTMAX15 assignments");
   keys.add("optional","CERTIFICATE_SKIN","Positive maximum displacement before certificate rebuild, in length units; requires CERTIFIED");
@@ -529,6 +540,13 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
   parseFlag("CERTIFIED",certified_);
   parse("CERTIFICATE_SKIN",certificateSkin_);
   parse("CERTIFICATE_RADIUS",certificateRadius_);
+  parse("CERTIFICATE_BLOCK_LENGTH",certificateBlockLength_);
+  if(!std::isfinite(certificateBlockLength_) || certificateBlockLength_<0.0) {
+    error("CERTIFICATE_BLOCK_LENGTH must be finite and nonnegative");
+  }
+  if(certificateBlockLength_>0.0 && !certified_) {
+    error("CERTIFICATE_BLOCK_LENGTH requires CERTIFIED");
+  }
   if(!std::isfinite(certificateRadius_) || certificateRadius_<0.0) {
     error("CERTIFICATE_RADIUS must be finite and nonnegative");
   }
@@ -680,6 +698,7 @@ void SoftVoronoiBase::finishSetup(const std::string& displayName) {
           other->sigma_==sigma_ && other->certified_==certified_ &&
           other->certificateSkin_==certificateSkin_ &&
           other->certificateRadius_==certificateRadius_ &&
+          other->certificateBlockLength_==certificateBlockLength_ &&
           std::tie(other->neighborCutoff_,other->neighborSkin_)==
           std::tie(neighborCutoff_,neighborSkin_) &&
           (certified_ || other->neighborList_->getStride()==neighborList_->getStride()) &&
@@ -791,6 +810,8 @@ void SoftVoronoiBase::saveNeighborListReference() {
 
 SoftVoronoiBase::~SoftVoronoiBase() {
   if(certified_) {
+    log.printf("  reactive Voronoi blocks %s: checks=%lu hits=%lu columns=%lu\n",
+               getLabel().c_str(),blockChecks_,blockHits_,blockColumns_);
     log.printf("  reactive Voronoi certificates %s: rebuilds=%lu certified_columns=%lu singleton_columns=%lu normalized_columns=%lu\n",
                getLabel().c_str(),certificateRebuilds_,certificateHits_,certificateSingletons_,certificateNormalizations_);
     log.printf("  reactive Voronoi coverage %s: local_columns=%lu full_fallbacks=%lu geometry_pairs=%lu\n",
@@ -1223,6 +1244,7 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
     certificateBox_=box;
     certificateOwner_.assign(assigned_.size(),0);
     certificateMargin_.resize(assigned_.size());
+    std::vector<double> ownerSeparation(assigned_.size());
     for(unsigned j=0; j<assigned_.size(); ++j) {
       double first=std::numeric_limits<double>::infinity(), second=first;
       double outsideLowerBound;
@@ -1239,6 +1261,45 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
         }
       }
       certificateMargin_[j]=std::min(second,outsideLowerBound)-first-2.0/kappa_;
+      ownerSeparation[j]=first;
+    }
+    certificateBlocks_.clear();
+    certificateBlockIndex_.clear();
+    if(certificateBlockLength_>0.0) {
+      // Membership is fixed for an epoch. Boundary crossing does not invalidate
+      // the proof: the displacement bound follows each member, not its current bin.
+      std::map<std::array<double,3>,unsigned> bins;
+      certificateBlockIndex_.resize(assigned_.size());
+      for(unsigned j=0; j<assigned_.size(); ++j) {
+        std::array<double,3> bin;
+        for(unsigned axis=0; axis<3; ++axis) {
+          double x=positions[centers_.size()+j][axis];
+          if(pbc_) {
+            x-=box(axis,axis)*std::floor(x/box(axis,axis));
+          }
+          bin[axis]=std::floor(x/certificateBlockLength_);
+          if(!std::isfinite(bin[axis])) {
+            error("CERTIFICATE_BLOCK_LENGTH is too small for these coordinates");
+          }
+        }
+        const auto inserted=bins.emplace(bin,certificateBlocks_.size());
+        if(inserted.second) {
+          certificateBlocks_.emplace_back();
+        }
+        const unsigned index=inserted.first->second;
+        certificateBlockIndex_[j]=index;
+        auto& block=certificateBlocks_[index];
+        block.columns.push_back(j);
+        block.margin=std::min(block.margin,certificateMargin_[j]);
+        block.separation=std::min(block.separation,ownerSeparation[j]);
+      }
+      for(auto& block: certificateBlocks_) {
+        std::map<unsigned,unsigned> counts;
+        for(const unsigned j: block.columns) {
+          ++counts[certificateOwner_[j]];
+        }
+        block.owners.assign(counts.begin(),counts.end());
+      }
     }
     std::fill(movement.begin(),movement.end(),0.0);
     maxCenterMovement=0.0;
@@ -1246,7 +1307,30 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
   }
   Assignment result;
   result.occupancy.assign(centers_.size(),0.0);
+  std::vector<bool> acceptedBlocks(certificateBlocks_.size(),false);
+  for(unsigned b=0; b<certificateBlocks_.size(); ++b) {
+    const auto& block=certificateBlocks_[b];
+    double maxAssignedMovement=0.0;
+    for(const unsigned j: block.columns) {
+      maxAssignedMovement=std::max(maxAssignedMovement,movement[centers_.size()+j]);
+    }
+    const double motion=maxCenterMovement+maxAssignedMovement;
+    ++blockChecks_;
+    // Both support saturation and noncoincident owner geometry are certified.
+    if(block.margin>2*motion+guard &&
+        block.separation>motion+guard+std::numeric_limits<double>::epsilon()) {
+      acceptedBlocks[b]=true;
+      for(const auto& owner: block.owners) {
+        result.occupancy[owner.first]+=owner.second;
+      }
+      ++blockHits_;
+      blockColumns_+=block.columns.size();
+    }
+  }
   for(unsigned j=0; j<assigned_.size(); ++j) {
+    if(!acceptedBlocks.empty() && acceptedBlocks[certificateBlockIndex_[j]]) {
+      continue;
+    }
     const double bound=2*(maxCenterMovement+movement[centers_.size()+j])+guard;
     if(certificateMargin_[j]>bound) {
       // Still validate the owner separation. The derivative of this exactly
@@ -2113,6 +2197,22 @@ centers. The default zero radius retains complete scans. This reduces setup
 memory but does not make the PAIR reduction or fallback cost globally linear. Exact support pruning uses the Entmax
 threshold bound, never a user-chosen charge tolerance.
 
+### Two-level spatial certificates
+
+Optional CERTIFICATE_BLOCK_LENGTH groups assigned atoms by their spatial bin
+at each certificate epoch. The minimum saturation margin of a block is tested
+against twice the maximum center plus member displacement. A second bound
+ensures that every owner separation remains nonzero. Accepted blocks reuse
+integer owner occupancies and zero assignment derivatives; failed blocks fall
+back to the individual certificate and complete-reference paths.
+
+This is an exact scheduling option, not a spatial mask or a changed CV.
+Per-atom coordinate validity and displacement monitoring remain O(N) each
+evaluation; there is no prediction of future steps or unsafe event scheduling.
+Block membership stays fixed until the epoch is rebuilt, including when atoms
+cross bin or periodic boundaries. A changed box invalidates the epoch.
+Zero (the default) disables block grouping. Block length is in current units.
+
 ## Experimental assignment definitions
 
 The default `SCORE=LINEAR ASSIGNMENT=SOFTMAX` preserves the existing definition.
@@ -2628,8 +2728,9 @@ PRINT ARG=solvation,solution_ion_distance,site_ion_distance FILE=COLVAR
 `REDUCTION=PAIR` preserves the original distance sum. `SPARSE_PAIR` requires
 ENTMAX15 and skips only centers with both zero defect and zero assignment
 derivative support. It evaluates the same Entmax pair observable, not the
-original Softmax observable. It is a correctness prototype before optimized
-active-list construction.
+original Softmax observable. Compact active index lists preserve the original summation order while avoiding
+inactive entries in the pair loop. The remaining pair cost is quadratic in the
+number of active selected centers.
 
 `REDUCTION=DIPOLE` instead returns `sqrt(D.D+eps*eps)-eps`, with
 `D=sum_i q_i mic(r_i-r_ref)` and `eps=DIPOLE_EPS` (default 1e-6 length units).
@@ -2880,16 +2981,21 @@ void VoronoiDistance::calculate() {
   } else {
     const bool directOwner=ownsDirectDerivatives();
     const bool within=(firstSize_==selection_.size());
+    std::vector<unsigned> activeRows,activeColumns;
     for(unsigned row=0; row<firstSize_; ++row) {
-      const unsigned i=selection_[row];
-      if(!activeCenters[i]) {
-        continue;
+      if(activeCenters[selection_[row]]) {
+        activeRows.push_back(selection_[row]);
       }
-      for(unsigned col=within ? row+1 : firstSize_; col<selection_.size(); ++col) {
-        const unsigned k=selection_[col];
-        if(!activeCenters[k]) {
-          continue;
-        }
+    }
+    for(unsigned col=within ? 0 : firstSize_; col<selection_.size(); ++col) {
+      if(activeCenters[selection_[col]]) {
+        activeColumns.push_back(selection_[col]);
+      }
+    }
+    for(unsigned row=0; row<activeRows.size(); ++row) {
+      const unsigned i=activeRows[row];
+      for(unsigned col=within ? row+1 : 0; col<activeColumns.size(); ++col) {
+        const unsigned k=activeColumns[col];
         const Vector distance=pbc_ ?
                               pbcDistance(getPosition(i),getPosition(k)) :
                               delta(getPosition(i),getPosition(k));
