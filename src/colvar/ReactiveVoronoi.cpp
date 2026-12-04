@@ -29,6 +29,8 @@
 #include "tools/OpenMP.h"
 
 #include <algorithm>
+#include <array>
+#include <unordered_map>
 #include <cctype>
 #include <cmath>
 #include <iomanip>
@@ -255,7 +257,8 @@ protected:
   std::string score_="LINEAR", assignmentMethod_="SOFTMAX";
   double sigma_=0.0;
   bool certified_=false;
-  double certificateSkin_=0.0;
+  double certificateSkin_=0.0, certificateRadius_=0.0;
+  unsigned long localColumns_=0, fullFallbacks_=0, certificatePairs_=0;
   std::vector<Vector> certificatePositions_;
   Tensor certificateBox_;
   std::vector<unsigned> certificateOwner_;
@@ -306,6 +309,7 @@ void SoftVoronoiBase::registerCommonKeywords(Keywords& keys) {
   keys.add("optional","KAPPA","Positive sharpness in inverse length units; required for SCORE=LINEAR");
   keys.add("compulsory","SCORE","LINEAR","Distance score: LINEAR or GAUSSIAN");
   keys.add("compulsory","ASSIGNMENT","SOFTMAX","Probability map: SOFTMAX or ENTMAX15");
+  keys.add("optional","CERTIFICATE_RADIUS","Initial local support radius in length units; zero (default) scans all centers; requires CERTIFIED");
   keys.addFlag("CERTIFIED",false,"Use exact saturation certificates for CPU LINEAR ENTMAX15 assignments");
   keys.add("optional","CERTIFICATE_SKIN","Positive maximum displacement before certificate rebuild, in length units; requires CERTIFIED");
   keys.add("optional","SIGMA","Positive Gaussian width in length units; required for SCORE=GAUSSIAN");
@@ -523,6 +527,13 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
   parse("SIGMA",sigma_);
   parseFlag("CERTIFIED",certified_);
   parse("CERTIFICATE_SKIN",certificateSkin_);
+  parse("CERTIFICATE_RADIUS",certificateRadius_);
+  if(!std::isfinite(certificateRadius_) || certificateRadius_<0.0) {
+    error("CERTIFICATE_RADIUS must be finite and nonnegative");
+  }
+  if(certificateRadius_>0.0 && !certified_) {
+    error("CERTIFICATE_RADIUS requires CERTIFIED");
+  }
   if(certified_) {
     if(assignmentMethod_!="ENTMAX15" || score_!="LINEAR") {
       error("CERTIFIED requires ASSIGNMENT=ENTMAX15 SCORE=LINEAR BACKEND=CPU");
@@ -619,7 +630,7 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
                     candidateCutoff,neighborStride,requestCellList,
                     useCellList_);
     filterCandidatePairs_=filterCandidatePairs_ || useCellList_;
-  } else {
+  } else if(!certified_) {
     neighborList_=Tools::make_unique<NeighborList>(
                     centers_,assigned_,serial_,false,pbc_,getPbc(),comm);
   }
@@ -667,9 +678,10 @@ void SoftVoronoiBase::finishSetup(const std::string& displayName) {
           other->score_==score_ && other->assignmentMethod_==assignmentMethod_ &&
           other->sigma_==sigma_ && other->certified_==certified_ &&
           other->certificateSkin_==certificateSkin_ &&
+          other->certificateRadius_==certificateRadius_ &&
           std::tie(other->neighborCutoff_,other->neighborSkin_)==
           std::tie(neighborCutoff_,neighborSkin_) &&
-          other->neighborList_->getStride()==neighborList_->getStride() &&
+          (certified_ || other->neighborList_->getStride()==neighborList_->getStride()) &&
           other->useCellList_==useCellList_) {
         shared_=other->shared_;
         ++shared_->consumers;
@@ -695,11 +707,17 @@ void SoftVoronoiBase::finishSetup(const std::string& displayName) {
     setLaunchable();
   }
   // PLUMED 2.8 needs the full atom list to preserve absolute-index mapping.
-  requestAtoms(neighborList_->getFullAtomList());
+  if(certified_) {
+    auto atomList=centers_;
+    atomList.insert(atomList.end(),assigned_.begin(),assigned_.end());
+    requestAtoms(atomList);
+  } else {
+    requestAtoms(neighborList_->getFullAtomList());
+  }
   log.printf("  %s assigns %u atoms over %u centers with kappa %g\n",
              displayName.c_str(),static_cast<unsigned>(assigned_.size()),
              static_cast<unsigned>(centers_.size()),kappa_);
-  if(neighborList_->getStride()>0) {
+  if(neighborList_ && neighborList_->getStride()>0) {
     log.printf("  neighbor cutoff %g skin %g stride %u using %s\n",
                neighborCutoff_,neighborSkin_,neighborList_->getStride(),
                useCellList_ ? "link cells" : "a pair scan");
@@ -707,7 +725,7 @@ void SoftVoronoiBase::finishSetup(const std::string& displayName) {
 }
 
 void SoftVoronoiBase::prepare() {
-  if(neighborList_->getStride()>0) {
+  if(neighborList_ && neighborList_->getStride()>0) {
     requestAtoms(neighborList_->getFullAtomList());
     invalidateList_=firstTime_ || getExchangeStep() ||
                     getStep()%neighborList_->getStride()==0;
@@ -774,6 +792,8 @@ SoftVoronoiBase::~SoftVoronoiBase() {
   if(certified_) {
     log.printf("  reactive Voronoi certificates %s: rebuilds=%lu certified_columns=%lu\n",
                getLabel().c_str(),certificateRebuilds_,certificateHits_);
+    log.printf("  reactive Voronoi coverage %s: local_columns=%lu full_fallbacks=%lu geometry_pairs=%lu\n",
+               getLabel().c_str(),localColumns_,fullFallbacks_,certificatePairs_);
   }
   log.printf("  reactive Voronoi %s: assignments=%lu cache_hits=%lu geometry_hits=%lu\n",
              getLabel().c_str(),evaluations_,hits_,geometryHits_);
@@ -1037,6 +1057,7 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
     }
   }
   const auto pairGeometry=[&](const unsigned i, const unsigned j) {
+    ++certificatePairs_;
     PairData pair= {};
     pair.center=i;
     pair.assigned=j;
@@ -1052,6 +1073,112 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
     }
     return pair;
   };
+  // Rebuild the spatial index from current coordinates on every evaluation.
+  // Its storage scales with centers, not box volume or the Cartesian product.
+  using Cell=std::array<int,3>;
+  struct CellHash {
+    std::size_t operator()(const Cell& cell) const {
+      std::size_t hash=0;
+      for(const int index: cell) {
+        hash^=std::hash<int> {}(index)+0x9e3779b9U+(hash<<6)+(hash>>2);
+      }
+      return hash;
+    }
+  };
+  std::unordered_map<Cell,std::vector<unsigned>,CellHash> cells;
+  const double queryRadius=certificateRadius_+guard;
+  bool useLocal=certificateRadius_>0.0 && std::isfinite(queryRadius);
+  Cell cellCounts= {{1,1,1}};
+  Vector cellWidths(queryRadius,queryRadius,queryRadius);
+  if(useLocal && pbc_) {
+    for(unsigned axis=0; axis<3; ++axis) {
+      // Capping the number of bins only increases their width; it cannot
+      // omit candidates. Sparse storage avoids allocation for empty space.
+      const double count=std::floor(box(axis,axis)/queryRadius);
+      cellCounts[axis]=static_cast<int>(std::max(1.0,std::min(1000000.0,count)));
+      cellWidths[axis]=box(axis,axis)/cellCounts[axis];
+    }
+  }
+  const auto locate=[&](const Vector& position) {
+    Cell cell= {{0,0,0}};
+    for(unsigned axis=0; axis<3; ++axis) {
+      double coordinate=position[axis];
+      if(pbc_) {
+        coordinate-=box(axis,axis)*std::floor(coordinate/box(axis,axis));
+      }
+      const double index=std::floor(coordinate/cellWidths[axis]);
+      if(!std::isfinite(index) || std::fabs(index)>1000000000.0) {
+        useLocal=false;
+        return cell;
+      }
+      cell[axis]=static_cast<int>(index);
+      if(pbc_) {
+        cell[axis]=std::max(0,std::min(cellCounts[axis]-1,cell[axis]));
+      }
+    }
+    return cell;
+  };
+  if(useLocal) {
+    cells.reserve(centers_.size());
+    for(unsigned i=0; i<centers_.size(); ++i) {
+      cells[locate(positions[i])].push_back(i);
+      if(!useLocal) {
+        cells.clear();
+        break;
+      }
+    }
+  }
+  const auto getColumn=[&](const unsigned j, double& outsideLowerBound) {
+    std::vector<PairData> column;
+    outsideLowerBound=std::numeric_limits<double>::infinity();
+    if(useLocal) {
+      const Cell home=locate(positions[centers_.size()+j]);
+      if(useLocal) {
+        std::vector<unsigned> candidates;
+        std::set<Cell> visited;
+        for(int dx=-1; dx<=1; ++dx) {
+          for(int dy=-1; dy<=1; ++dy) {
+            for(int dz=-1; dz<=1; ++dz) {
+              Cell cell= {{home[0]+dx,home[1]+dy,home[2]+dz}};
+              if(pbc_) {
+                for(unsigned axis=0; axis<3; ++axis) {
+                  cell[axis]=(cell[axis]+cellCounts[axis])%cellCounts[axis];
+                }
+              }
+              if(!visited.insert(cell).second) {
+                continue;
+              }
+              const auto found=cells.find(cell);
+              if(found!=cells.end()) {
+                candidates.insert(candidates.end(),found->second.begin(),found->second.end());
+              }
+            }
+          }
+        }
+        // Keep the complete-reference summation order, independent of cells.
+        std::sort(candidates.begin(),candidates.end());
+        double nearest=std::numeric_limits<double>::infinity();
+        for(const unsigned i: candidates) {
+          column.push_back(pairGeometry(i,j));
+          nearest=std::min(nearest,column.back().length);
+        }
+        // Every omitted center is at least queryRadius away. If this strict
+        // bound fails, the complete reference is used, never truncated weights.
+        if(nearest+2.0/kappa_+guard<certificateRadius_) {
+          outsideLowerBound=certificateRadius_;
+          ++localColumns_;
+          return column;
+        }
+      }
+      column.clear();
+      ++fullFallbacks_;
+    }
+    column.reserve(centers_.size());
+    for(unsigned i=0; i<centers_.size(); ++i) {
+      column.push_back(pairGeometry(i,j));
+    }
+    return column;
+  };
   if(rebuild) {
     certificatePositions_=positions;
     certificateBox_=box;
@@ -1059,8 +1186,11 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
     certificateMargin_.resize(assigned_.size());
     for(unsigned j=0; j<assigned_.size(); ++j) {
       double first=std::numeric_limits<double>::infinity(), second=first;
-      for(unsigned i=0; i<centers_.size(); ++i) {
-        const double length=pairGeometry(i,j).length;
+      double outsideLowerBound;
+      const auto column=getColumn(j,outsideLowerBound);
+      for(const auto& pair: column) {
+        const unsigned i=pair.center;
+        const double length=pair.length;
         if(length<first) {
           second=first;
           first=length;
@@ -1069,7 +1199,7 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
           second=std::min(second,length);
         }
       }
-      certificateMargin_[j]=second-first-2.0/kappa_;
+      certificateMargin_[j]=std::min(second,outsideLowerBound)-first-2.0/kappa_;
     }
     std::fill(movement.begin(),movement.end(),0.0);
     maxCenterMovement=0.0;
@@ -1087,12 +1217,11 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
       ++certificateHits_;
       continue;
     }
-    std::vector<PairData> column;
-    column.reserve(centers_.size());
+    double outsideLowerBound;
+    auto column=getColumn(j,outsideLowerBound);
     double maximum=-std::numeric_limits<double>::infinity();
-    for(unsigned i=0; i<centers_.size(); ++i) {
-      column.push_back(pairGeometry(i,j));
-      maximum=std::max(maximum,column.back().score);
+    for(const auto& pair: column) {
+      maximum=std::max(maximum,pair.score);
     }
     // A shifted score <= -2 cannot enter Entmax15 support. This is an exact
     // mathematical support test, not a numerical small-weight threshold.
@@ -1925,9 +2054,16 @@ not freeze centers, direct distance derivatives, or a molecular region.
 
 These certificates optimize an existing CV definition; they do not change
 its values or derivatives. `CERTIFICATE_SKIN` affects rebuild work only.
-The current implementation retains the full neighbor-list allocation at
-setup and full scans for uncertified columns. It does not claim linear
-memory or globally linear runtime. Exact support pruning uses the Entmax
+Certified mode does not allocate the full center/assigned neighbor list.
+With `CERTIFICATE_RADIUS>0`, a sparse cell index proposes candidates. A
+column is accepted only if its nearest distance plus `2/KAPPA` and a
+floating-point guard is strictly smaller than the radius. Otherwise all
+centers are scanned. The radius controls work, not the mathematical CV;
+omitted centers are proven outside Entmax support. Bins are rebuilt from
+current coordinates and periodic duplicate bins are visited only once.
+Certificate margins also account for the distance lower bound on omitted
+centers. The default zero radius retains complete scans. This reduces setup
+memory but does not make the PAIR reduction or fallback cost globally linear. Exact support pruning uses the Entmax
 threshold bound, never a user-chosen charge tolerance.
 
 ## Experimental assignment definitions
