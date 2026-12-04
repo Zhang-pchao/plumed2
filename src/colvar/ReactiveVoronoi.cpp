@@ -2639,12 +2639,43 @@ For example (lengths must use a consistent unit):
 s: VORONOI_DISTANCE CENTERS=1,2 ASSIGNED=3,4,5,6 REFERENCE=2 KAPPA=3 GROUP1=1,2 ASSIGNMENT=ENTMAX15 REDUCTION=DIPOLE BACKEND=CPU
 PRINT ARG=s FILE=COLVAR
 ```
+
+## Periodic first-harmonic charge reduction
+
+`REDUCTION=FOURIER` uses the complete neutral center pool and periodic boundary
+conditions. With cell row vectors $\mathbf a_k$, fractional positions $s_{ik}$,
+$C_k=\sum_i q_i\cos(2\pi s_{ik})$, $S_k=\sum_i q_i\sin(2\pi s_{ik})$, it returns
+
+$$
+ F=\sqrt{\epsilon^2+\sum_{k=1}^3
+       \frac{|\mathbf a_k|^2}{4\pi^2}(C_k^2+S_k^2)}-\epsilon.
+$$
+
+FOURIER_EPS sets the positive regularizer in length units (default 0.01).
+Unlike a minimum-image dipole, these periodic phases have no image branch jump.
+The reduction is linear in the number of centers; this excludes assignment,
+neighbor construction, and other MD costs. Both coordinate derivatives and all
+nine affine-cell derivatives include the explicit cell dependence of the formula.
+For a triclinic cell this is a basis-dependent charge-mode norm, not a Euclidean
+pair separation. It also depends on finite cell size; multiple defects can cancel.
+Keep a separate activity coordinate such as VORONOI_COORDINATION POWER=2.
+The regularized norm has zero slope at zero. Saturated Entmax assignments can
+still produce flat neutral regions; periodic smoothness does not establish
+sampling efficiency or reaction-coordinate quality. No legacy PAIR equivalence
+is implied. FIRST harmonics only are implemented.
+
+```plumed
+f: VORONOI_DISTANCE CENTERS=1,2 ASSIGNED=3,4,5,6 REFERENCE=2 KAPPA=3 GROUP1=1,2 ASSIGNMENT=ENTMAX15 REDUCTION=FOURIER FOURIER_EPS=0.01 BACKEND=CPU
+PRINT ARG=f FILE=COLVAR
+```
 */
 //+ENDPLUMEDOC
 
 class VoronoiDistance : public SoftVoronoiBase {
   std::string reduction_="PAIR";
   double dipoleEpsilon_=1e-6;
+  double fourierEpsilon_=1e-2;
+  void calculateFourier(const Assignment&);
   void calculateDipole(const Assignment&);
   std::uint64_t pairCount_=0;
   std::vector<unsigned> selection_;
@@ -2665,7 +2696,8 @@ void VoronoiDistance::registerKeywords(Keywords& keys) {
   keys.addDOI("10.1021/acs.langmuir.4c05004");
   keys.addDOI("10.1021/acs.jctc.5c00705");
   registerCommonKeywords(keys);
-  keys.add("compulsory","REDUCTION","PAIR","PAIR, SPARSE_PAIR (Entmax only), or DIPOLE (complete neutral pool)");
+  keys.add("compulsory","REDUCTION","PAIR","PAIR, SPARSE_PAIR (Entmax only), DIPOLE or FOURIER (complete neutral pool)");
+  keys.add("optional","FOURIER_EPS","Positive norm regularizer in length units (default 0.01); FOURIER only");
   keys.add("optional","DIPOLE_EPS","Positive norm regularizer in length units (default 1e-6); DIPOLE only");
   keys.add("atoms","GROUP1","First explicit subset of CENTERS");
   keys.add("atoms","GROUP2","Optional disjoint second subset of CENTERS; if omitted, unique pairs within GROUP1 are used");
@@ -2676,8 +2708,8 @@ VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
   Action(ao),
   SoftVoronoiBase(ao) {
   parse("REDUCTION",reduction_);
-  if(reduction_!="PAIR" && reduction_!="SPARSE_PAIR" && reduction_!="DIPOLE") {
-    error("REDUCTION must be PAIR, SPARSE_PAIR or DIPOLE");
+  if(reduction_!="PAIR" && reduction_!="SPARSE_PAIR" && reduction_!="DIPOLE" && reduction_!="FOURIER") {
+    error("REDUCTION must be PAIR, SPARSE_PAIR, DIPOLE or FOURIER");
   }
   if(reduction_=="SPARSE_PAIR" && assignmentMethod_!="ENTMAX15") {
     error("REDUCTION=SPARSE_PAIR requires ASSIGNMENT=ENTMAX15");
@@ -2686,6 +2718,15 @@ VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
     parse("DIPOLE_EPS",dipoleEpsilon_);
     if(!std::isfinite(dipoleEpsilon_) || dipoleEpsilon_<=0.0) {
       error("DIPOLE_EPS must be finite and positive");
+    }
+  }
+  if(reduction_=="FOURIER") {
+    parse("FOURIER_EPS",fourierEpsilon_);
+    if(!std::isfinite(fourierEpsilon_) || fourierEpsilon_<=0.0) {
+      error("FOURIER_EPS must be finite and positive");
+    }
+    if(!pbc_) {
+      error("REDUCTION=FOURIER requires PBC");
     }
   }
   std::vector<AtomNumber> group1Atoms;
@@ -2710,21 +2751,29 @@ VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
     selection_.insert(selection_.end(),group2.begin(),group2.end());
     pairCount_=static_cast<std::uint64_t>(firstSize_)*group2.size();
   }
-  if(reduction_=="DIPOLE") {
+  if(reduction_=="DIPOLE" || reduction_=="FOURIER") {
     if(!group2Atoms.empty() || selection_.size()!=centers_.size()) {
-      error("REDUCTION=DIPOLE requires GROUP1 to contain all CENTERS and no GROUP2");
+      error("REDUCTION="+reduction_+" requires GROUP1 to contain all CENTERS and no GROUP2");
     }
     const double referenceSum=std::accumulate(reference_.begin(),reference_.end(),0.0);
     if(std::fabs(referenceSum-assigned_.size())>1e-12) {
-      error("REDUCTION=DIPOLE requires a neutral pool: sum(REFERENCE)=number of ASSIGNED atoms");
+      error("REDUCTION="+reduction_+" requires a neutral pool: sum(REFERENCE)=number of ASSIGNED atoms");
     }
   }
   finishSetup("VORONOI_DISTANCE");
-  log.printf("  reducing %llu explicit center pairs\n",static_cast<unsigned long long>(pairCount_));
+  if(reduction_=="FOURIER" || reduction_=="DIPOLE") {
+    log.printf("  %s reduction over %u centers\n",reduction_.c_str(),unsigned(centers_.size()));
+  } else {
+    log.printf("  reducing %llu explicit center pairs\n",static_cast<unsigned long long>(pairCount_));
+  }
 }
 
 void VoronoiDistance::calculate() {
   const Assignment& assignment=calculateAssignment();
+  if(reduction_=="FOURIER") {
+    calculateFourier(assignment);
+    return;
+  }
   if(reduction_=="DIPOLE") {
     calculateDipole(assignment);
     return;
@@ -2807,6 +2856,75 @@ void VoronoiDistance::calculate() {
   addAssignmentDerivatives(assignment,derivativeByDefect,
                            derivatives,virial);
   finalize(value,derivatives,virial);
+}
+
+void VoronoiDistance::calculateFourier(const Assignment& assignment) {
+  const auto defect=defects(assignment);
+  const auto& box=getPbc().getBox();
+  const auto& inverse=getPbc().getInvBox();
+  const double pi=std::acos(-1.0);
+  std::vector<Vector> cosine(centers_.size()), sine(centers_.size());
+  Vector cosineSum, sineSum, prefactor;
+  for(unsigned axis=0; axis<3; ++axis) {
+    double lengthSquared=0.0;
+    for(unsigned cart=0; cart<3; ++cart) {
+      if(!std::isfinite(box(axis,cart)) || !std::isfinite(inverse(cart,axis))) {
+        error("REDUCTION=FOURIER requires a finite nonsingular cell");
+      }
+      lengthSquared+=box(axis,cart)*box(axis,cart);
+    }
+    if(lengthSquared<=0.0) {
+      error("REDUCTION=FOURIER requires nonzero cell vectors");
+    }
+    prefactor[axis]=lengthSquared/(4*pi*pi);
+  }
+  for(unsigned i=0; i<centers_.size(); ++i) {
+    const Vector fractional=getPbc().realToScaled(getPosition(i));
+    for(unsigned axis=0; axis<3; ++axis) {
+      // Reduce phases before trig evaluation; no discontinuous image enters the observable.
+      const double angle=2*pi*(fractional[axis]-std::nearbyint(fractional[axis]));
+      cosine[i][axis]=std::cos(angle);
+      sine[i][axis]=std::sin(angle);
+      cosineSum[axis]+=defect[i]*cosine[i][axis];
+      sineSum[axis]+=defect[i]*sine[i][axis];
+    }
+  }
+  double squared=0.0;
+  for(unsigned axis=0; axis<3; ++axis) {
+    squared+=prefactor[axis]*(cosineSum[axis]*cosineSum[axis]+sineSum[axis]*sineSum[axis]);
+  }
+  const double norm=std::sqrt(squared+fourierEpsilon_*fourierEpsilon_);
+  std::vector<double> sensitivity(centers_.size(),0.0);
+  std::vector<Vector> derivatives(getNumberOfAtoms());
+  Tensor virial;
+  const bool directOwner=ownsDirectDerivatives();
+  for(unsigned i=0; i<centers_.size(); ++i) {
+    for(unsigned axis=0; axis<3; ++axis) {
+      sensitivity[i]+=prefactor[axis]*(cosineSum[axis]*cosine[i][axis]+sineSum[axis]*sine[i][axis])/norm;
+      if(directOwner) {
+        const double phaseDerivative=2*pi*defect[i]*prefactor[axis]*
+                                     (-cosineSum[axis]*sine[i][axis]+sineSum[axis]*cosine[i][axis])/norm;
+        for(unsigned cart=0; cart<3; ++cart) {
+          derivatives[i][cart]+=phaseDerivative*inverse(cart,axis);
+        }
+      }
+    }
+  }
+  if(directOwner) {
+    // Under affine strain the fractional phases stay fixed. Only cell lengths
+    // contribute directly; assignment virial is propagated separately below.
+    for(unsigned axis=0; axis<3; ++axis) {
+      Vector cellVector;
+      for(unsigned cart=0; cart<3; ++cart) {
+        cellVector[cart]=box(axis,cart);
+      }
+      const double modeSquared=cosineSum[axis]*cosineSum[axis]+sineSum[axis]*sineSum[axis];
+      virial-=(modeSquared/(4*pi*pi*norm))*Tensor(cellVector,cellVector);
+    }
+  }
+  addAssignmentDerivatives(assignment,sensitivity,derivatives,virial);
+  // Stable near zero, where subtracting epsilon from norm loses precision.
+  finalize(squared/(norm+fourierEpsilon_),derivatives,virial);
 }
 
 void VoronoiDistance::calculateDipole(const Assignment& assignment) {

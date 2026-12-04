@@ -18,7 +18,7 @@ struct System {
   std::array<double,9> box{{9,0,0,0,10,0,0,0,11}}, virial{};
   std::array<double,5> values{};
   double energy=0;
-  System(std::string options, bool shared, bool nopbc, unsigned id) {
+  System(std::string options, bool shared, bool nopbc, unsigned id, bool fourier=false, std::string fourierExtra="") {
     int precision=8, atoms=12;
     double dt=.00025;
     p.cmd("setRealPrecision",&precision);
@@ -33,7 +33,7 @@ struct System {
     };
     read("a: VORONOI_COORDINATION"+common+options+mode+" POWER=2");
     read("b: VORONOI_DISTANCE"+common+options+mode+" GROUP1=1,2,3,4 REDUCTION="+(shared && options.find("ENTMAX15")!=std::string::npos ? "SPARSE_PAIR" : "PAIR"));
-    read("c: VORONOI_DISTANCE"+common+options+mode+" GROUP1=1,2,3,4 REDUCTION=DIPOLE DIPOLE_EPS=0.001");
+    read("c: VORONOI_DISTANCE"+common+options+mode+" GROUP1=1,2,3,4 REDUCTION="+(fourier ? "FOURIER FOURIER_EPS="+(fourierExtra.empty() ? std::string("0.01") : fourierExtra) : "DIPOLE DIPOLE_EPS=0.001"));
     // Different normalization/score on the same atoms must not share assignment results.
     read("d: VORONOI_COORDINATION"+common+mode+" KAPPA=2 POWER=2");
     read("e: VORONOI_COORDINATION"+common+mode+" SCORE=GAUSSIAN SIGMA=0.55 POWER=2");
@@ -166,6 +166,75 @@ int main() {
       }
     }
   }
+  double fourierFd=0, fourierStrain=0, fourierPeriodic=0;
+  for(const std::string cfg: {
+        " KAPPA=2", " KAPPA=2 ASSIGNMENT=ENTMAX15", " SCORE=GAUSSIAN SIGMA=0.8 ASSIGNMENT=ENTMAX15"
+      }) {
+    System system(cfg,true,false,id++,true);
+    system.box= {{9,.7,.2,.3,10,.4,.1,.2,11}};
+    system.evaluate();
+    const auto original=system.x, force=system.f;
+    const auto cell=system.box, stress=system.virial;
+    const auto values=system.values;
+    const double h=1e-6;
+    for(unsigned k=0; k<original.size(); ++k) {
+      system.x=original;
+      system.x[k]+=h;
+      system.evaluate();
+      const double plus=system.energy;
+      system.x[k]-=2*h;
+      system.evaluate();
+      fourierFd=std::max(fourierFd,std::abs(force[k]+(plus-system.energy)/(2*h)));
+    }
+    for(unsigned a=0; a<3; ++a) {
+      for(unsigned b=0; b<3; ++b) {
+        double energies[2];
+        for(unsigned side=0; side<2; ++side) {
+          const double strain=side==0 ? h : -h;
+          system.x=original;
+          system.box=cell;
+          for(unsigned atom=0; atom<12; ++atom) {
+            system.x[3*atom+b]+=strain*original[3*atom+a];
+          }
+          for(unsigned row=0; row<3; ++row) {
+            system.box[3*row+b]+=strain*cell[3*row+a];
+          }
+          system.evaluate();
+          energies[side]=system.energy;
+        }
+        fourierStrain=std::max(fourierStrain,std::abs(stress[3*a+b]-(energies[0]-energies[1])/(2*h)));
+      }
+    }
+    system.x=original;
+    system.box=cell;
+    for(unsigned atom=0; atom<12; ++atom) {
+      for(unsigned axis=0; axis<3; ++axis) {
+        system.x[3*atom+axis]+=.37*(axis+1);
+        for(unsigned row=0; row<3; ++row) {
+          system.x[3*atom+axis]+=(int((atom+row)%3)-1)*cell[3*row+axis];
+        }
+      }
+    }
+    system.evaluate();
+    for(unsigned k=0; k<force.size(); ++k) {
+      fourierPeriodic=std::max(fourierPeriodic,std::abs(force[k]-system.f[k]));
+    }
+    for(unsigned k=0; k<values.size(); ++k) {
+      fourierPeriodic=std::max(fourierPeriodic,std::abs(values[k]-system.values[k]));
+    }
+  }
+  unsigned fourierRejected=0;
+  for(unsigned test=0; test<2; ++test) {
+    try {
+      System invalid(" KAPPA=2",true,test==0,id++,true,test==1 ? "-1" : "");
+    } catch(const std::exception& error) {
+      const std::string message=error.what();
+      if(message.find(test==0 ? "requires PBC" : "FOURIER_EPS must")!=std::string::npos) {
+        ++fourierRejected;
+      }
+    }
+  }
+  std::cout<<"fourier_coordinate_fd "<<fourierFd<<" all_nine_strains_fd "<<fourierStrain<<" wrapping_translation "<<fourierPeriodic<<" rejected "<<fourierRejected<<"\n";
   unsigned rejected=0;
   for(const auto& item: std::vector<std::pair<std::string,std::string>> {
   {" KAPPA=2 CERTIFICATE_RADIUS=3", "CERTIFICATE_RADIUS requires"},
@@ -188,7 +257,7 @@ int main() {
     }
   }
   std::cout<<"coordinate_fd "<<fd<<" strain_fd "<<vd<<" certificate_error "<<certificateError<<" sharing "<<sharing<<"\n";
-  const bool pass=std::isfinite(fd)&&std::isfinite(vd)&&fd<2e-5&&vd<2e-5&&sharing<1e-10&&certificateError<1e-10&&rejected==10;
+  const bool pass=std::isfinite(fd)&&std::isfinite(vd)&&fd<2e-5&&vd<2e-5&&sharing<1e-10&&certificateError<1e-10&&rejected==10&&fourierFd<2e-5&&fourierStrain<2e-5&&fourierPeriodic<1e-10&&fourierRejected==2;
   std::ofstream out("output");
   out<<(pass ? "PASS" : "FAIL")<<" sparse definitions, mixed caches and derivatives\n";
   return pass ? 0 : 1;
