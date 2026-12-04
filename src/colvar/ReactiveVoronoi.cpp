@@ -254,6 +254,14 @@ protected:
   double kappa_;
   std::string score_="LINEAR", assignmentMethod_="SOFTMAX";
   double sigma_=0.0;
+  bool certified_=false;
+  double certificateSkin_=0.0;
+  std::vector<Vector> certificatePositions_;
+  Tensor certificateBox_;
+  std::vector<unsigned> certificateOwner_;
+  std::vector<double> certificateMargin_;
+  unsigned long certificateRebuilds_=0, certificateHits_=0;
+  Assignment computeCertifiedAssignment();
   double neighborCutoff_;
   double neighborSkin_;
   std::shared_ptr<NeighborList> neighborList_;
@@ -298,6 +306,8 @@ void SoftVoronoiBase::registerCommonKeywords(Keywords& keys) {
   keys.add("optional","KAPPA","Positive sharpness in inverse length units; required for SCORE=LINEAR");
   keys.add("compulsory","SCORE","LINEAR","Distance score: LINEAR or GAUSSIAN");
   keys.add("compulsory","ASSIGNMENT","SOFTMAX","Probability map: SOFTMAX or ENTMAX15");
+  keys.addFlag("CERTIFIED",false,"Use exact saturation certificates for CPU LINEAR ENTMAX15 assignments");
+  keys.add("optional","CERTIFICATE_SKIN","Positive maximum displacement before certificate rebuild, in length units; requires CERTIFIED");
   keys.add("optional","SIGMA","Positive Gaussian width in length units; required for SCORE=GAUSSIAN");
   keys.add("compulsory","REFERENCE",
            "One intended occupancy broadcast to all CENTERS, or one value per CENTER in CENTERS order");
@@ -511,6 +521,18 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
   }
   parse("KAPPA",kappa_);
   parse("SIGMA",sigma_);
+  parseFlag("CERTIFIED",certified_);
+  parse("CERTIFICATE_SKIN",certificateSkin_);
+  if(certified_) {
+    if(assignmentMethod_!="ENTMAX15" || score_!="LINEAR") {
+      error("CERTIFIED requires ASSIGNMENT=ENTMAX15 SCORE=LINEAR BACKEND=CPU");
+    }
+    if(!std::isfinite(certificateSkin_) || certificateSkin_<=0.0) {
+      error("CERTIFICATE_SKIN must be finite and positive with CERTIFIED");
+    }
+  } else if(certificateSkin_!=0.0) {
+    error("CERTIFICATE_SKIN requires CERTIFIED");
+  }
   if(score_=="LINEAR") {
     if(!std::isfinite(kappa_) || kappa_<=0.0) {
       error("KAPPA must be finite and positive");
@@ -533,6 +555,9 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
   broadcastOrCheck(reference_,centers_.size(),"REFERENCE");
 
   parse("BACKEND",backend_);
+  if(certified_ && backend_!="CPU") {
+    error("CERTIFIED requires BACKEND=CPU");
+  }
   std::transform(backend_.begin(),backend_.end(),backend_.begin(),
   [](const char value) {
     return static_cast<char>(std::toupper(static_cast<unsigned char>(value)));
@@ -640,7 +665,8 @@ void SoftVoronoiBase::finishSetup(const std::string& displayName) {
           other->assigned_==assigned_ && other->pbc_==pbc_ &&
           other->serial_==serial_ && other->backend_==backend_ &&
           other->score_==score_ && other->assignmentMethod_==assignmentMethod_ &&
-          other->sigma_==sigma_ &&
+          other->sigma_==sigma_ && other->certified_==certified_ &&
+          other->certificateSkin_==certificateSkin_ &&
           std::tie(other->neighborCutoff_,other->neighborSkin_)==
           std::tie(neighborCutoff_,neighborSkin_) &&
           other->neighborList_->getStride()==neighborList_->getStride() &&
@@ -745,6 +771,10 @@ void SoftVoronoiBase::saveNeighborListReference() {
 }
 
 SoftVoronoiBase::~SoftVoronoiBase() {
+  if(certified_) {
+    log.printf("  reactive Voronoi certificates %s: rebuilds=%lu certified_columns=%lu\n",
+               getLabel().c_str(),certificateRebuilds_,certificateHits_);
+  }
   log.printf("  reactive Voronoi %s: assignments=%lu cache_hits=%lu geometry_hits=%lu\n",
              getLabel().c_str(),evaluations_,hits_,geometryHits_);
 }
@@ -952,10 +982,157 @@ void SoftVoronoiBase::packCudaNeighbors(CudaNeighbors& neighbors) {
   }
 }
 
+// Entmax15 has exactly one nonzero weight if the best score exceeds all
+// others by at least two. Complete-pool nearest/second-nearest distances at
+// an epoch prove this until relative motions can close that score gap.
+SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
+  const auto& positions=getPositions();
+  const Tensor box=getPbc().getBox();
+  double numericalScale=std::max(1.0,1.0/kappa_);
+  for(const auto& position: positions) {
+    if(!finiteVector(position)) {
+      error("CERTIFIED encountered non-finite coordinates");
+    }
+    for(unsigned axis=0; axis<3; ++axis) {
+      numericalScale=std::max(numericalScale,std::fabs(position[axis]));
+    }
+  }
+  if(pbc_) {
+    if(!getPbc().isSet() || !finiteTensor(box)) {
+      error("CERTIFIED requires a finite periodic box");
+    }
+    for(unsigned axis=0; axis<3; ++axis) {
+      if(box(axis,axis)<=0.0) {
+        error("CERTIFIED requires positive orthorhombic box lengths");
+      }
+      numericalScale=std::max(numericalScale,box(axis,axis));
+      for(unsigned other=0; other<3; ++other) {
+        if(axis!=other && box(axis,other)!=0.0) {
+          error("CERTIFIED currently requires orthorhombic PBC or NOPBC");
+        }
+      }
+    }
+  }
+  const double guard=128*std::numeric_limits<double>::epsilon()*numericalScale;
+  const auto displacement=[&](const Vector& first, const Vector& second) {
+    return pbc_ ? pbcDistance(first,second) : delta(first,second);
+  };
+  bool rebuild=certificatePositions_.size()!=positions.size();
+  if(pbc_ && !rebuild) {
+    for(unsigned axis=0; axis<3; ++axis) {
+      for(unsigned other=0; other<3; ++other) {
+        rebuild=rebuild || box(axis,other)!=certificateBox_(axis,other);
+      }
+    }
+  }
+  std::vector<double> movement(positions.size(),0.0);
+  double maxCenterMovement=0.0;
+  if(!rebuild) {
+    for(unsigned atom=0; atom<positions.size(); ++atom) {
+      movement[atom]=displacement(certificatePositions_[atom],positions[atom]).modulo();
+      rebuild=rebuild || movement[atom]>certificateSkin_;
+      if(atom<centers_.size()) {
+        maxCenterMovement=std::max(maxCenterMovement,movement[atom]);
+      }
+    }
+  }
+  const auto pairGeometry=[&](const unsigned i, const unsigned j) {
+    PairData pair= {};
+    pair.center=i;
+    pair.assigned=j;
+    pair.distance=displacement(positions[i],positions[centers_.size()+j]);
+    pair.length=pair.distance.modulo();
+    if(!finiteVector(pair.distance) || !std::isfinite(pair.length) ||
+        pair.length<=std::numeric_limits<double>::epsilon()) {
+      error("CERTIFIED encountered invalid CENTER/ASSIGNED separation");
+    }
+    pair.score=-kappa_*pair.length;
+    if(!std::isfinite(pair.score)) {
+      error("CERTIFIED encountered non-finite score");
+    }
+    return pair;
+  };
+  if(rebuild) {
+    certificatePositions_=positions;
+    certificateBox_=box;
+    certificateOwner_.assign(assigned_.size(),0);
+    certificateMargin_.resize(assigned_.size());
+    for(unsigned j=0; j<assigned_.size(); ++j) {
+      double first=std::numeric_limits<double>::infinity(), second=first;
+      for(unsigned i=0; i<centers_.size(); ++i) {
+        const double length=pairGeometry(i,j).length;
+        if(length<first) {
+          second=first;
+          first=length;
+          certificateOwner_[j]=i;
+        } else {
+          second=std::min(second,length);
+        }
+      }
+      certificateMargin_[j]=second-first-2.0/kappa_;
+    }
+    std::fill(movement.begin(),movement.end(),0.0);
+    maxCenterMovement=0.0;
+    ++certificateRebuilds_;
+  }
+  Assignment result;
+  result.occupancy.assign(centers_.size(),0.0);
+  for(unsigned j=0; j<assigned_.size(); ++j) {
+    const double bound=2*(maxCenterMovement+movement[centers_.size()+j])+guard;
+    if(certificateMargin_[j]>bound) {
+      // Still validate the owner separation. The derivative of this exactly
+      // saturated column is zero; no stale pair distance is stored or reused.
+      pairGeometry(certificateOwner_[j],j);
+      result.occupancy[certificateOwner_[j]]+=1.0;
+      ++certificateHits_;
+      continue;
+    }
+    std::vector<PairData> column;
+    column.reserve(centers_.size());
+    double maximum=-std::numeric_limits<double>::infinity();
+    for(unsigned i=0; i<centers_.size(); ++i) {
+      column.push_back(pairGeometry(i,j));
+      maximum=std::max(maximum,column.back().score);
+    }
+    // A shifted score <= -2 cannot enter Entmax15 support. This is an exact
+    // mathematical support test, not a numerical small-weight threshold.
+    column.erase(std::remove_if(column.begin(),column.end(),[&](const PairData& pair) {
+      return pair.score-maximum<=-2.0;
+    }),column.end());
+    double lower=-2.0, upper=0.0;
+    for(unsigned iteration=0; iteration<64; ++iteration) {
+      const double threshold=0.5*(lower+upper);
+      double total=0.0;
+      for(const auto& pair: column) {
+        const double root=std::max(0.0,0.5*(pair.score-maximum-threshold));
+        total+=root*root;
+      }
+      if(total>1.0) {
+        lower=threshold;
+      } else {
+        upper=threshold;
+      }
+    }
+    const double threshold=0.5*(lower+upper);
+    for(auto& pair: column) {
+      const double root=std::max(0.0,0.5*(pair.score-maximum-threshold));
+      pair.weight=root*root;
+      result.occupancy[pair.center]+=pair.weight;
+      if(pair.weight>0.0) {
+        result.pairs.push_back(pair);
+      }
+    }
+  }
+  return result;
+}
+
 SoftVoronoiBase::Assignment SoftVoronoiBase::computeAssignment(const bool wait) {
   const auto context=cudaContext();
   if(!context && !wait) {
     return Assignment();
+  }
+  if(certified_) {
+    return computeCertifiedAssignment();
   }
   auto& neighbors=shared_ ? shared_->cudaNeighbors : independentCudaNeighbors_;
   // CPU and CUDA use the same rebuild and safe-skin criteria.
@@ -1729,6 +1906,29 @@ changes can introduce small discontinuities because the retained weights are
 renormalized.  Prefer exact mode for derivative validation and for small or
 moderate systems.  Use NLIST only after a value-and-force convergence scan
 demonstrates a useful speed/accuracy tradeoff for the target system.
+
+## Exact saturated-assignment certificates
+
+`CERTIFIED CERTIFICATE_SKIN=...` is an experimental CPU optimization for
+`SCORE=LINEAR ASSIGNMENT=ENTMAX15`, with complete candidate coverage and a
+single MPI rank. The skin is a positive length. Orthorhombic PBC and NOPBC
+are supported; changing any box element rebuilds the certificate epoch.
+The complete center pool establishes each assigned atom's nearest and
+second-nearest distances. An exactly saturated weight may be reused only
+while the original distance gap minus `2/KAPPA` exceeds twice the sum of
+that atom's displacement and the largest center displacement, with a
+floating-point guard. All other columns are evaluated against all centers.
+Coordinates are checked on every evaluation, including same-step trials and
+rejected moves. Atom identities are the immutable action atom lists; atoms
+can exchange chemical roles without changing the lists. This option does
+not freeze centers, direct distance derivatives, or a molecular region.
+
+These certificates optimize an existing CV definition; they do not change
+its values or derivatives. `CERTIFICATE_SKIN` affects rebuild work only.
+The current implementation retains the full neighbor-list allocation at
+setup and full scans for uncertified columns. It does not claim linear
+memory or globally linear runtime. Exact support pruning uses the Entmax
+threshold bound, never a user-chosen charge tolerance.
 
 ## Experimental assignment definitions
 

@@ -64,7 +64,7 @@ int main() {
   unsigned id=0;
   double fd=0,vd=0,sharing=0;
   for(const std::string cfg: {
-        " KAPPA=2", " SCORE=GAUSSIAN SIGMA=0.5", " KAPPA=2 ASSIGNMENT=ENTMAX15", " SCORE=GAUSSIAN SIGMA=0.8 ASSIGNMENT=ENTMAX15"
+        " KAPPA=2", " SCORE=GAUSSIAN SIGMA=0.5", " KAPPA=2 ASSIGNMENT=ENTMAX15", " SCORE=GAUSSIAN SIGMA=0.8 ASSIGNMENT=ENTMAX15", " KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_SKIN=0.08"
       }) {
     for(const bool nopbc: {
           false,true
@@ -119,8 +119,49 @@ int main() {
       }
     }
   }
+  double certificateError=0.0;
+  for(const bool nopbc: {
+        false,true
+      }) {
+    for(const std::string sharpness: {
+          "3","8"
+        }) {
+      const std::string options=" KAPPA="+sharpness+" ASSIGNMENT=ENTMAX15";
+      System full(options,true,nopbc,id++);
+      System certified(options+" CERTIFIED CERTIFICATE_SKIN=0.08",true,nopbc,id++);
+      const auto initial=full.x;
+      for(unsigned frame=0; frame<80; ++frame) {
+        full.x=initial;
+        for(unsigned k=0; k<full.x.size(); ++k) {
+          full.x[k]+=.04*std::sin(.2*frame+.7*k);
+        }
+        if(frame==20 || frame==40) {
+          full.x[12]+=1.6; // move a proton to a competing center, then roll back
+        }
+        if(frame>=50 && !nopbc) {
+          full.box[0]=9.1; // a box change must invalidate the epoch
+        }
+        certified.x=full.x;
+        certified.box=full.box;
+        full.evaluate();
+        certified.evaluate(); // repeated same-step coordinates must be rechecked
+        for(unsigned k=0; k<full.f.size(); ++k) {
+          certificateError=std::max(certificateError,std::abs(full.f[k]-certified.f[k]));
+        }
+        for(unsigned k=0; k<full.virial.size(); ++k) {
+          certificateError=std::max(certificateError,std::abs(full.virial[k]-certified.virial[k]));
+        }
+        for(unsigned k=0; k<full.values.size(); ++k) {
+          certificateError=std::max(certificateError,std::abs(full.values[k]-certified.values[k]));
+        }
+      }
+    }
+  }
   unsigned rejected=0;
   for(const auto& item: std::vector<std::pair<std::string,std::string>> {
+  {" KAPPA=2 CERTIFIED CERTIFICATE_SKIN=0.08", "CERTIFIED requires ASSIGNMENT"},
+  {" KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED", "CERTIFICATE_SKIN must be"},
+  {" KAPPA=2 CERTIFICATE_SKIN=0.08", "CERTIFICATE_SKIN requires"},
   {" KAPPA=2 ASSIGNMENT=INVALID", "ASSIGNMENT must be"},
   {" KAPPA=2 SCORE=INVALID", "SCORE must be"},
   {" SCORE=GAUSSIAN", "SIGMA must be"},
@@ -135,8 +176,8 @@ int main() {
       }
     }
   }
-  std::cout<<"coordinate_fd "<<fd<<" strain_fd "<<vd<<" sharing "<<sharing<<"\n";
-  const bool pass=std::isfinite(fd)&&std::isfinite(vd)&&fd<2e-5&&vd<2e-5&&sharing<1e-10&&rejected==5;
+  std::cout<<"coordinate_fd "<<fd<<" strain_fd "<<vd<<" certificate_error "<<certificateError<<" sharing "<<sharing<<"\n";
+  const bool pass=std::isfinite(fd)&&std::isfinite(vd)&&fd<2e-5&&vd<2e-5&&sharing<1e-10&&certificateError<1e-10&&rejected==8;
   std::ofstream out("output");
   out<<(pass ? "PASS" : "FAIL")<<" sparse definitions, mixed caches and derivatives\n";
   return pass ? 0 : 1;
