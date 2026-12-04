@@ -2677,6 +2677,38 @@ is implied. FIRST harmonics only are implemented.
 f: VORONOI_DISTANCE CENTERS=1,2 ASSIGNED=3,4,5,6 REFERENCE=2 KAPPA=3 GROUP1=1,2 ASSIGNMENT=ENTMAX15 REDUCTION=FOURIER FOURIER_EPS=0.01 BACKEND=CPU
 PRINT ARG=f FILE=COLVAR
 ```
+## Periodic distances for selected groups
+
+`REDUCTION=CHORD_PAIR` preserves GROUP1/GROUP2 and the signed defect product
+of PAIR, but replaces each distance by a regularized periodic chord:
+
+\f[
+ d_{ik}=\sqrt{\epsilon^2+\sum_\alpha
+ \frac{|\mathbf a_\alpha|^2}{\pi^2}
+ \sin^2(\pi(s_{k\alpha}-s_{i\alpha}))}-\epsilon.
+\f]
+
+Here s are fractional coordinates and a are cell vectors. CHORD_EPS is positive
+and defaults to 0.01 in the current length units. The reduction is smooth across
+cell images and at coincident center positions. It has analytical atomic and
+cell derivatives, requires PBC and BACKEND=CPU, and supports nonneutral pools
+and disjoint groups. Assignment regularity and its own declared restrictions
+still apply. The pair loop remains quadratic, unlike the full-pool FOURIER
+reduction. For orthogonal cells and separations small relative to the cell,
+the chord approaches Euclidean distance (apart from the regularizer).
+For general cells it defines a basis-dependent periodic metric, not a minimum
+Euclidean distance. Cancellation between signed group contributions is possible.
+
+This is a distinct observable, not a correction that makes the circular-reference
+DIPOLE equal to the original distance. DIPOLE can jump when a nonzero fractional
+defect crosses an image boundary relative to its circular reference, even when
+the total defect is zero. It remains a diagnostic with that explicit limitation.
+Changing a reduction requires a new bias history and appropriate bias widths.
+
+```plumed
+c: VORONOI_DISTANCE CENTERS=1,2,3,4 ASSIGNED=5,6,7,8,9,10,11,12 REFERENCE=2 KAPPA=3 ASSIGNMENT=ENTMAX15 GROUP1=1,2 GROUP2=3,4 REDUCTION=CHORD_PAIR CHORD_EPS=0.01 BACKEND=CPU
+```
+
 */
 //+ENDPLUMEDOC
 
@@ -2684,6 +2716,8 @@ class VoronoiDistance : public SoftVoronoiBase {
   std::string reduction_="PAIR";
   double dipoleEpsilon_=1e-6;
   double fourierEpsilon_=1e-2;
+  double chordEpsilon_=1e-2;
+  void calculateChordPair(const Assignment&);
   void calculateFourier(const Assignment&);
   void calculateDipole(const Assignment&);
   std::uint64_t pairCount_=0;
@@ -2705,7 +2739,8 @@ void VoronoiDistance::registerKeywords(Keywords& keys) {
   keys.addDOI("10.1021/acs.langmuir.4c05004");
   keys.addDOI("10.1021/acs.jctc.5c00705");
   registerCommonKeywords(keys);
-  keys.add("compulsory","REDUCTION","PAIR","PAIR, SPARSE_PAIR (Entmax only), DIPOLE or FOURIER (complete neutral pool)");
+  keys.add("compulsory","REDUCTION","PAIR","PAIR, SPARSE_PAIR (Entmax only), CHORD_PAIR, DIPOLE or FOURIER (complete neutral pool)");
+  keys.add("optional","CHORD_EPS","Positive chord-distance regularizer in length units (default 0.01); CHORD_PAIR only");
   keys.add("optional","FOURIER_EPS","Positive norm regularizer in length units (default 0.01); FOURIER only");
   keys.add("optional","DIPOLE_EPS","Positive norm regularizer in length units (default 1e-6); DIPOLE only");
   keys.add("atoms","GROUP1","First explicit subset of CENTERS");
@@ -2717,11 +2752,23 @@ VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
   Action(ao),
   SoftVoronoiBase(ao) {
   parse("REDUCTION",reduction_);
-  if(reduction_!="PAIR" && reduction_!="SPARSE_PAIR" && reduction_!="DIPOLE" && reduction_!="FOURIER") {
-    error("REDUCTION must be PAIR, SPARSE_PAIR, DIPOLE or FOURIER");
+  if(reduction_!="PAIR" && reduction_!="SPARSE_PAIR" && reduction_!="DIPOLE" && reduction_!="FOURIER" && reduction_!="CHORD_PAIR") {
+    error("REDUCTION must be PAIR, SPARSE_PAIR, CHORD_PAIR, DIPOLE or FOURIER");
   }
   if(reduction_=="SPARSE_PAIR" && assignmentMethod_!="ENTMAX15") {
     error("REDUCTION=SPARSE_PAIR requires ASSIGNMENT=ENTMAX15");
+  }
+  if(reduction_=="CHORD_PAIR") {
+    parse("CHORD_EPS",chordEpsilon_);
+    if(!std::isfinite(chordEpsilon_) || chordEpsilon_<=0.0) {
+      error("CHORD_EPS must be finite and positive");
+    }
+    if(!pbc_) {
+      error("REDUCTION=CHORD_PAIR requires PBC");
+    }
+    if(backend_!="CPU") {
+      error("REDUCTION=CHORD_PAIR currently requires BACKEND=CPU");
+    }
   }
   if(reduction_=="DIPOLE") {
     parse("DIPOLE_EPS",dipoleEpsilon_);
@@ -2779,6 +2826,10 @@ VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
 
 void VoronoiDistance::calculate() {
   const Assignment& assignment=calculateAssignment();
+  if(reduction_=="CHORD_PAIR") {
+    calculateChordPair(assignment);
+    return;
+  }
   if(reduction_=="FOURIER") {
     calculateFourier(assignment);
     return;
@@ -2864,6 +2915,70 @@ void VoronoiDistance::calculate() {
 
   addAssignmentDerivatives(assignment,derivativeByDefect,
                            derivatives,virial);
+  finalize(value,derivatives,virial);
+}
+
+void VoronoiDistance::calculateChordPair(const Assignment& assignment) {
+  const auto defect=defects(assignment);
+  const auto& box=getPbc().getBox();
+  const auto& inverse=getPbc().getInvBox();
+  const double pi=std::acos(-1.0);
+  std::array<Vector,3> cell;
+  Vector lengthSquared;
+  for(unsigned axis=0; axis<3; ++axis) {
+    for(unsigned cart=0; cart<3; ++cart) {
+      if(!std::isfinite(box(axis,cart)) || !std::isfinite(inverse(cart,axis))) {
+        error("REDUCTION=CHORD_PAIR requires a finite nonsingular cell");
+      }
+      cell[axis][cart]=box(axis,cart);
+    }
+    lengthSquared[axis]=cell[axis].modulo2();
+    if(lengthSquared[axis]<=0.0) {
+      error("REDUCTION=CHORD_PAIR requires nonzero cell vectors");
+    }
+  }
+  std::vector<double> sensitivity(centers_.size(),0.0);
+  std::vector<Vector> derivatives(getNumberOfAtoms());
+  Tensor virial;
+  double value=0.0;
+  const bool within=firstSize_==selection_.size();
+  const bool directOwner=ownsDirectDerivatives();
+  for(unsigned row=0; row<firstSize_; ++row) {
+    const unsigned i=selection_[row];
+    for(unsigned col=within ? row+1 : firstSize_; col<selection_.size(); ++col) {
+      const unsigned k=selection_[col];
+      Vector fractional=getPbc().realToScaled(getPosition(k)-getPosition(i));
+      Vector sine, cosine;
+      double squared=0.0;
+      for(unsigned axis=0; axis<3; ++axis) {
+        // Only trigonometric phases use the representative; sin^2 is periodic.
+        fractional[axis]-=std::nearbyint(fractional[axis]);
+        sine[axis]=std::sin(pi*fractional[axis]);
+        cosine[axis]=std::cos(pi*fractional[axis]);
+        squared+=lengthSquared[axis]*sine[axis]*sine[axis]/(pi*pi);
+      }
+      const double norm=std::sqrt(squared+chordEpsilon_*chordEpsilon_);
+      const double distance=squared/(norm+chordEpsilon_);
+      const double product=defect[i]*defect[k];
+      value-=product*distance;
+      sensitivity[i]-=defect[k]*distance;
+      sensitivity[k]-=defect[i]*distance;
+      if(directOwner) {
+        Vector gradient;
+        for(unsigned axis=0; axis<3; ++axis) {
+          const double phaseDerivative=lengthSquared[axis]*sine[axis]*cosine[axis]/(pi*norm);
+          for(unsigned cart=0; cart<3; ++cart) {
+            gradient[cart]-=product*phaseDerivative*inverse(cart,axis);
+          }
+          // Fractional phases are fixed under affine strain; differentiate cell lengths.
+          virial+=(product*sine[axis]*sine[axis]/(pi*pi*norm))*Tensor(cell[axis],cell[axis]);
+        }
+        derivatives[i]-=gradient;
+        derivatives[k]+=gradient;
+      }
+    }
+  }
+  addAssignmentDerivatives(assignment,sensitivity,derivatives,virial);
   finalize(value,derivatives,virial);
 }
 
