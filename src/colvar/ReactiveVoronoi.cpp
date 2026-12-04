@@ -252,6 +252,8 @@ protected:
   bool useCellList_;
   bool haveNeighborReference_;
   double kappa_;
+  std::string score_="LINEAR", assignmentMethod_="SOFTMAX";
+  double sigma_=0.0;
   double neighborCutoff_;
   double neighborSkin_;
   std::shared_ptr<NeighborList> neighborList_;
@@ -293,7 +295,10 @@ public:
 void SoftVoronoiBase::registerCommonKeywords(Keywords& keys) {
   keys.add("atoms","CENTERS","Atoms that receive the smooth assignment");
   keys.add("atoms","ASSIGNED","Atoms that are distributed over CENTERS");
-  keys.add("compulsory","KAPPA","Positive soft-assignment sharpness in inverse PLUMED length units");
+  keys.add("optional","KAPPA","Positive sharpness in inverse length units; required for SCORE=LINEAR");
+  keys.add("compulsory","SCORE","LINEAR","Distance score: LINEAR or GAUSSIAN");
+  keys.add("compulsory","ASSIGNMENT","SOFTMAX","Probability map: SOFTMAX or ENTMAX15");
+  keys.add("optional","SIGMA","Positive Gaussian width in length units; required for SCORE=GAUSSIAN");
   keys.add("compulsory","REFERENCE",
            "One intended occupancy broadcast to all CENTERS, or one value per CENTER in CENTERS order");
   keys.add("compulsory","BACKEND","CPU","Assignment backend: CPU, CUDA, or opt-in AUTO detection");
@@ -496,9 +501,33 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
     }
   }
 
+  parse("SCORE",score_);
+  parse("ASSIGNMENT",assignmentMethod_);
+  if(score_!="LINEAR" && score_!="GAUSSIAN") {
+    error("SCORE must be LINEAR or GAUSSIAN");
+  }
+  if(assignmentMethod_!="SOFTMAX" && assignmentMethod_!="ENTMAX15") {
+    error("ASSIGNMENT must be SOFTMAX or ENTMAX15");
+  }
   parse("KAPPA",kappa_);
-  if(!std::isfinite(kappa_) || kappa_<=0.0) {
-    error("KAPPA must be finite and positive");
+  parse("SIGMA",sigma_);
+  if(score_=="LINEAR") {
+    if(!std::isfinite(kappa_) || kappa_<=0.0) {
+      error("KAPPA must be finite and positive");
+    }
+    if(sigma_!=0.0) {
+      error("SIGMA requires SCORE=GAUSSIAN");
+    }
+  } else {
+    if(!std::isfinite(sigma_) || sigma_<=0.0) {
+      error("SIGMA must be finite and positive for SCORE=GAUSSIAN");
+    }
+    if(kappa_!=0.0) {
+      error("KAPPA is not used with SCORE=GAUSSIAN; specify SIGMA instead");
+    }
+  }
+  if(assignmentMethod_=="ENTMAX15" && comm.Get_size()!=1) {
+    error("ASSIGNMENT=ENTMAX15 currently requires a single MPI rank");
   }
   parseVector("REFERENCE",reference_);
   broadcastOrCheck(reference_,centers_.size(),"REFERENCE");
@@ -526,6 +555,9 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
   int neighborStride=0;
   parseFlag("NLIST",useNeighborList);
   if(useNeighborList) {
+    if(assignmentMethod_=="ENTMAX15") {
+      error("ASSIGNMENT=ENTMAX15 currently requires full candidates without NLIST");
+    }
     parse("NL_CUTOFF",neighborCutoff);
     parse("NL_STRIDE",neighborStride);
     parse("NL_SKIN",neighborSkin);
@@ -607,6 +639,8 @@ void SoftVoronoiBase::finishSetup(const std::string& displayName) {
       if(other->shared_ && other->centers_==centers_ &&
           other->assigned_==assigned_ && other->pbc_==pbc_ &&
           other->serial_==serial_ && other->backend_==backend_ &&
+          other->score_==score_ && other->assignmentMethod_==assignmentMethod_ &&
+          other->sigma_==sigma_ &&
           std::tie(other->neighborCutoff_,other->neighborSkin_)==
           std::tie(neighborCutoff_,neighborSkin_) &&
           other->neighborList_->getStride()==neighborList_->getStride() &&
@@ -838,7 +872,9 @@ std::shared_ptr<ReactiveVoronoiBackend> SoftVoronoiBase::cudaContext() {
     return nullptr;
   }
   std::string unsupported;
-  if(comm.Get_size()!=1) {
+  if(score_!="LINEAR" || assignmentMethod_!="SOFTMAX") {
+    unsupported="SCORE/ASSIGNMENT combination; use BACKEND=CPU for the experimental definitions";
+  } else if(comm.Get_size()!=1) {
     unsupported="multiple MPI ranks";
   } else if(pbc_) {
     const Tensor& box=getPbc().getBox();
@@ -1087,7 +1123,8 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeAssignment(const bool wait) 
       pair.score=std::numeric_limits<double>::quiet_NaN();
       return;
     }
-    pair.score=-kappa_*pair.length;
+    pair.score=score_=="LINEAR" ? -kappa_*pair.length :
+               -0.5*(pair.length/sigma_)*(pair.length/sigma_);
     if(!std::isfinite(pair.score)) {
       recordFailure(InvalidScore);
       return;
@@ -1231,6 +1268,40 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeAssignment(const bool wait) 
     }
   }
 
+  // Full single-rank Entmax reference. Scores are shifted by their maximum.
+  // The threshold is in [-2,0]; no numerical support-pruning tolerance is used.
+  if(assignmentMethod_=="ENTMAX15") {
+    std::vector<std::vector<unsigned>> byAssigned(assigned_.size());
+    for(unsigned p=0; p<result.pairs.size(); ++p) {
+      byAssigned[result.pairs[p].assigned].push_back(p);
+    }
+    result.occupancy.assign(centers_.size(),0.0);
+    for(unsigned j=0; j<assigned_.size(); ++j) {
+      double lower=-2.0, upper=0.0;
+      for(unsigned iteration=0; iteration<64; ++iteration) {
+        const double threshold=0.5*(lower+upper);
+        double total=0.0;
+        for(const unsigned p: byAssigned[j]) {
+          const double root=std::max(0.0,0.5*(result.pairs[p].score-maximumScore[j]-threshold));
+          total+=root*root;
+        }
+        if(total>1.0) {
+          lower=threshold;
+        } else {
+          upper=threshold;
+        }
+      }
+      const double threshold=0.5*(lower+upper);
+      for(const unsigned p: byAssigned[j]) {
+        auto& pair=result.pairs[p];
+        const double root=std::max(0.0,0.5*(pair.score-maximumScore[j]-threshold));
+        pair.weight=root*root;
+        result.occupancy[pair.center]+=pair.weight;
+      }
+    }
+    return result;
+  }
+
   // Form stable exponential weights and normalize each assigned atom.
   std::vector<double> normalization(assigned_.size(),0.0);
   if(numberOfThreads==1) {
@@ -1334,6 +1405,24 @@ void SoftVoronoiBase::addAssignmentDerivatives(
       }
     return;
   }
+  if(assignmentMethod_=="ENTMAX15") {
+    std::vector<double> totalRoot(assigned_.size(),0.0), weighted(assigned_.size(),0.0);
+    for(const auto& pair: assignment.pairs) {
+      const double root=std::sqrt(pair.weight);
+      totalRoot[pair.assigned]+=root;
+      weighted[pair.assigned]+=root*derivativeByDefect[pair.center];
+    }
+    for(const auto& pair: assignment.pairs) {
+      const double slope=score_=="LINEAR" ? -kappa_ : -pair.length/(sigma_*sigma_);
+      const double radial=slope*std::sqrt(pair.weight)*
+                          (derivativeByDefect[pair.center]-weighted[pair.assigned]/totalRoot[pair.assigned]);
+      const Vector gradient=(radial/pair.length)*pair.distance;
+      derivatives[pair.center]-=gradient;
+      derivatives[centers_.size()+pair.assigned]+=gradient;
+      virial-=Tensor(gradient,pair.distance);
+    }
+    return;
+  }
   unsigned numberOfThreads=1;
 #ifdef _OPENMP
   numberOfThreads=OpenMP::getGoodNumThreads(assignment.pairs);
@@ -1369,7 +1458,7 @@ void SoftVoronoiBase::addAssignmentDerivatives(
     for(unsigned p=0; p<assignment.pairs.size(); ++p) {
       const PairData& pair=assignment.pairs[p];
       const double radialDerivative=
-        -kappa_*pair.weight*
+        (score_=="LINEAR" ? -kappa_ : -pair.length/(sigma_*sigma_))*pair.weight*
         (derivativeByDefect[pair.center]-meanDerivative[pair.assigned]);
       const Vector pairDerivative=
         (radialDerivative/pair.length)*pair.distance;
@@ -1387,7 +1476,7 @@ void SoftVoronoiBase::addAssignmentDerivatives(
       const unsigned thread=OpenMP::getThreadNum();
       const PairData& pair=assignment.pairs[p];
       const double radialDerivative=
-        -kappa_*pair.weight*
+        (score_=="LINEAR" ? -kappa_ : -pair.length/(sigma_*sigma_))*pair.weight*
         (derivativeByDefect[pair.center]-meanDerivative[pair.assigned]);
       const Vector pairDerivative=
         (radialDerivative/pair.length)*pair.distance;
@@ -1640,6 +1729,26 @@ changes can introduce small discontinuities because the retained weights are
 renormalized.  Prefer exact mode for derivative validation and for small or
 moderate systems.  Use NLIST only after a value-and-force convergence scan
 demonstrates a useful speed/accuracy tradeoff for the target system.
+
+## Experimental assignment definitions
+
+The default `SCORE=LINEAR ASSIGNMENT=SOFTMAX` preserves the existing definition.
+`SCORE=GAUSSIAN SIGMA=0.3` uses the dimensionless score `-r*r/(2*SIGMA*SIGMA)`;
+omit KAPPA in this mode. SIGMA has the current PLUMED length unit. A score is
+separate from the probability map. `ASSIGNMENT=ENTMAX15` uses
+`w_i = max((z_i-tau)/2,0)^2`, where tau makes the weights sum to one for each
+assigned atom. Its Jacobian uses `u_i=sqrt(w_i)` and
+`J_ik=u_i*(delta_ik-u_k/sum(u))`. Single-center saturation has exactly zero
+assignment derivative; this can create an unhelpful flat region for biasing.
+A parameter scan and reaction-state validation are required before sampling.
+
+The first Entmax implementation requires a single MPI rank and complete
+candidates (no NLIST). New score/probability combinations use the CPU backend;
+explicit CUDA reports an error and AUTO reports its CPU fallback. Different
+score, width or probability settings do not share cached assignments.
+These definitions change the CV; equality to the original Softmax is not an
+acceptance requirement. Coordinate and box derivatives must agree with the
+numerical derivative of the selected definition.
 
 ## Shared and CUDA assignment backends
 
@@ -2130,10 +2239,39 @@ PRINT ARG=solvation,solution_ion_distance,site_ion_distance FILE=COLVAR
   mathematical observable if that behavior is not intended.
 - A periodic trajectory jumps: inspect minimum-image branch crossings and
   whether an unwrapped or externally referenced coordinate is actually needed.
+
+## Experimental distance reductions
+
+`REDUCTION=PAIR` preserves the original distance sum. `SPARSE_PAIR` requires
+ENTMAX15 and skips only centers with both zero defect and zero assignment
+derivative support. It evaluates the same Entmax pair observable, not the
+original Softmax observable. It is a correctness prototype before optimized
+active-list construction.
+
+`REDUCTION=DIPOLE` instead returns `sqrt(D.D+eps*eps)-eps`, with
+`D=sum_i q_i mic(r_i-r_ref)` and `eps=DIPOLE_EPS` (default 1e-6 length units).
+GROUP1 must contain every CENTER, GROUP2 must be absent and the pool must be
+neutral by construction. Under orthorhombic PBC, r_ref is the circular mean
+weighted by abs(q_i), as in arXiv:2610.13265, equations 10-11. A degenerate
+circular mean is rejected. Without PBC the ordinary neutral dipole is used.
+The derivatives of the common reference cancel by neutrality on a fixed
+minimum-image branch. The regularized norm has zero slope at D=0. This does
+not remove minimum-image branch discontinuities or multipair cancellation;
+validate these limitations before enhanced sampling. Triclinic PBC is not
+supported by this initial dipole implementation.
+
+For example (lengths must use a consistent unit):
+```plumed
+s: VORONOI_DISTANCE CENTERS=1,2 ASSIGNED=3,4,5,6 REFERENCE=2 KAPPA=3 GROUP1=1,2 ASSIGNMENT=ENTMAX15 REDUCTION=DIPOLE BACKEND=CPU
+PRINT ARG=s FILE=COLVAR
+```
 */
 //+ENDPLUMEDOC
 
 class VoronoiDistance : public SoftVoronoiBase {
+  std::string reduction_="PAIR";
+  double dipoleEpsilon_=1e-6;
+  void calculateDipole(const Assignment&);
   std::uint64_t pairCount_=0;
   std::vector<unsigned> selection_;
   unsigned firstSize_=0;
@@ -2153,6 +2291,8 @@ void VoronoiDistance::registerKeywords(Keywords& keys) {
   keys.addDOI("10.1021/acs.langmuir.4c05004");
   keys.addDOI("10.1021/acs.jctc.5c00705");
   registerCommonKeywords(keys);
+  keys.add("compulsory","REDUCTION","PAIR","PAIR, SPARSE_PAIR (Entmax only), or DIPOLE (complete neutral pool)");
+  keys.add("optional","DIPOLE_EPS","Positive norm regularizer in length units (default 1e-6); DIPOLE only");
   keys.add("atoms","GROUP1","First explicit subset of CENTERS");
   keys.add("atoms","GROUP2","Optional disjoint second subset of CENTERS; if omitted, unique pairs within GROUP1 are used");
   setScalarDescription(keys,"the distance-weighted product of selected smooth occupancy defects");
@@ -2161,6 +2301,19 @@ void VoronoiDistance::registerKeywords(Keywords& keys) {
 VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
   Action(ao),
   SoftVoronoiBase(ao) {
+  parse("REDUCTION",reduction_);
+  if(reduction_!="PAIR" && reduction_!="SPARSE_PAIR" && reduction_!="DIPOLE") {
+    error("REDUCTION must be PAIR, SPARSE_PAIR or DIPOLE");
+  }
+  if(reduction_=="SPARSE_PAIR" && assignmentMethod_!="ENTMAX15") {
+    error("REDUCTION=SPARSE_PAIR requires ASSIGNMENT=ENTMAX15");
+  }
+  if(reduction_=="DIPOLE") {
+    parse("DIPOLE_EPS",dipoleEpsilon_);
+    if(!std::isfinite(dipoleEpsilon_) || dipoleEpsilon_<=0.0) {
+      error("DIPOLE_EPS must be finite and positive");
+    }
+  }
   std::vector<AtomNumber> group1Atoms;
   std::vector<AtomNumber> group2Atoms;
   parseAtomList("GROUP1",group1Atoms);
@@ -2183,18 +2336,42 @@ VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
     selection_.insert(selection_.end(),group2.begin(),group2.end());
     pairCount_=static_cast<std::uint64_t>(firstSize_)*group2.size();
   }
+  if(reduction_=="DIPOLE") {
+    if(!group2Atoms.empty() || selection_.size()!=centers_.size()) {
+      error("REDUCTION=DIPOLE requires GROUP1 to contain all CENTERS and no GROUP2");
+    }
+    const double referenceSum=std::accumulate(reference_.begin(),reference_.end(),0.0);
+    if(std::fabs(referenceSum-assigned_.size())>1e-12) {
+      error("REDUCTION=DIPOLE requires a neutral pool: sum(REFERENCE)=number of ASSIGNED atoms");
+    }
+  }
   finishSetup("VORONOI_DISTANCE");
   log.printf("  reducing %llu explicit center pairs\n",static_cast<unsigned long long>(pairCount_));
 }
 
 void VoronoiDistance::calculate() {
   const Assignment& assignment=calculateAssignment();
+  if(reduction_=="DIPOLE") {
+    calculateDipole(assignment);
+    return;
+  }
   const std::vector<double> defect=defects(assignment);
   std::vector<double> derivativeByDefect(centers_.size(),0.0);
   std::vector<Vector> derivatives(getNumberOfAtoms());
   Tensor virial;
   double value=0.0;
 
+  std::vector<bool> activeCenters(centers_.size(),true);
+  if(reduction_=="SPARSE_PAIR") {
+    for(unsigned i=0; i<activeCenters.size(); ++i) {
+      activeCenters[i]=defect[i]!=0.0;
+    }
+    for(const auto& pair: assignment.pairs) {
+      if(pair.weight>0.0 && pair.weight<1.0) {
+        activeCenters[pair.center]=true;
+      }
+    }
+  }
   auto* reducer=dynamic_cast<ReactiveVoronoiDistanceBackend*>(assignment.cuda.get());
   // Amortize the GPU launch and the partial results returned for each center.
   // A highly asymmetric cross group has little pair work per returned row.
@@ -2222,8 +2399,14 @@ void VoronoiDistance::calculate() {
     const bool within=(firstSize_==selection_.size());
     for(unsigned row=0; row<firstSize_; ++row) {
       const unsigned i=selection_[row];
+      if(!activeCenters[i]) {
+        continue;
+      }
       for(unsigned col=within ? row+1 : firstSize_; col<selection_.size(); ++col) {
         const unsigned k=selection_[col];
+        if(!activeCenters[k]) {
+          continue;
+        }
         const Vector distance=pbc_ ?
                               pbcDistance(getPosition(i),getPosition(k)) :
                               delta(getPosition(i),getPosition(k));
@@ -2250,6 +2433,60 @@ void VoronoiDistance::calculate() {
   addAssignmentDerivatives(assignment,derivativeByDefect,
                            derivatives,virial);
   finalize(value,derivatives,virial);
+}
+
+void VoronoiDistance::calculateDipole(const Assignment& assignment) {
+  const auto defect=defects(assignment);
+  Vector reference;
+  if(pbc_) {
+    const auto box=getPbc().getBox();
+    const double weight=std::accumulate(defect.begin(),defect.end(),0.0,
+    [](const double sum, const double value) {
+      return sum+std::fabs(value);
+    });
+    const double pi=std::acos(-1.0);
+    for(unsigned axis=0; axis<3; ++axis) {
+      for(unsigned other=0; other<3; ++other) {
+        if(axis!=other && box(axis,other)!=0.0) {
+          error("REDUCTION=DIPOLE currently requires orthorhombic PBC");
+        }
+      }
+      if(!std::isfinite(box(axis,axis)) || box(axis,axis)<=0.0) {
+        error("REDUCTION=DIPOLE requires positive finite box lengths");
+      }
+      double cosine=0.0, sine=0.0;
+      for(unsigned i=0; i<centers_.size(); ++i) {
+        const double angle=2*pi*getPosition(i)[axis]/box(axis,axis);
+        cosine+=std::fabs(defect[i])*std::cos(angle);
+        sine+=std::fabs(defect[i])*std::sin(angle);
+      }
+      if(weight>0.0 && std::hypot(cosine,sine)<=1e-12*weight) {
+        error("REDUCTION=DIPOLE circular charge center is degenerate");
+      }
+      reference[axis]=box(axis,axis)*std::atan2(sine,cosine)/(2*pi);
+    }
+  }
+  std::vector<Vector> displacements(centers_.size());
+  Vector dipole;
+  for(unsigned i=0; i<centers_.size(); ++i) {
+    displacements[i]=pbc_ ? pbcDistance(reference,getPosition(i)) : getPosition(i);
+    dipole+=defect[i]*displacements[i];
+  }
+  const double norm=std::sqrt(dipole.modulo2()+dipoleEpsilon_*dipoleEpsilon_);
+  const Vector direction=(1.0/norm)*dipole;
+  std::vector<double> sensitivity(centers_.size());
+  std::vector<Vector> derivatives(getNumberOfAtoms());
+  Tensor virial;
+  for(unsigned i=0; i<centers_.size(); ++i) {
+    sensitivity[i]=dotProduct(direction,displacements[i]);
+    if(ownsDirectDerivatives()) {
+      const Vector direct=defect[i]*direction;
+      derivatives[i]+=direct;
+      virial-=Tensor(direct,displacements[i]);
+    }
+  }
+  addAssignmentDerivatives(assignment,sensitivity,derivatives,virial);
+  finalize(norm-dipoleEpsilon_,derivatives,virial);
 }
 
 //+PLUMEDOC COLVAR VORONOI_POSITION
