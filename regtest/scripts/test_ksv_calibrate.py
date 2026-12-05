@@ -2,6 +2,11 @@
 """Run with python regtest/scripts/test_ksv_calibrate.py from the source root."""
 import copy
 import importlib.util
+import hashlib
+import json
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 import unittest
 
@@ -65,6 +70,72 @@ class CalibrationTests(unittest.TestCase):
         self.document["candidates"][1]["trials"][0]["pair"] = 100
         with self.assertRaises(ValueError):
             MODULE.choose(self.document)
+
+    def test_second_fastest_qualified_candidate_can_win(self):
+        # The fastest median is noisy; a slower candidate wins every pair.
+        noisy = self.document["candidates"][1]
+        for trial, value in zip(noisy["trials"], [0.5, 0.5, 2.0]):
+            trial["ms_per_step"] = value
+        stable = copy.deepcopy(noisy)
+        stable["name"] = "stable"
+        for trial, value in zip(stable["trials"], [1.0, 1.1, 0.9]):
+            trial["ms_per_step"] = value
+        self.document["candidates"].append(stable)
+        self.assertEqual(MODULE.choose(self.document)["selected"], "stable")
+
+    def test_reject_boolean_measurement_and_length(self):
+        for field in ("timing", "length"):
+            doc = copy.deepcopy(self.document)
+            if field == "timing":
+                doc["candidates"][1]["trials"][0]["ms_per_step"] = True
+            else:
+                doc["candidates"][1]["options"]["CERTIFICATE_SKIN"] = True
+            with self.assertRaises(ValueError):
+                MODULE.choose(doc)
+
+    def test_duplicate_names_rejected_even_if_unqualified(self):
+        bad = copy.deepcopy(self.document["candidates"][1])
+        bad["validation"]["status"] = "FAIL"
+        self.document["candidates"].insert(1, bad)
+        with self.assertRaises(ValueError):
+            MODULE.choose(self.document)
+
+    def test_pair_order_does_not_change_selection(self):
+        before = MODULE.choose(self.document)
+        self.document["candidates"][1]["trials"].reverse()
+        self.assertEqual(MODULE.choose(self.document), before)
+
+    def test_cli_hash_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "input.dat"
+            original = ("sa: VORONOI_COORDINATION KSV CENTERS=1 ASSIGNED=2 "
+                        "REFERENCE=1 KAPPA=3 BACKEND=CPU\n")
+            source.write_text(original)
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            doc = copy.deepcopy(self.document)
+            doc["identity"]["input_sha256"] = digest
+            for candidate in doc["candidates"]:
+                candidate["identity"]["input_sha256"] = digest
+            measurements = root / "measurements.json"
+            measurements.write_text(json.dumps(doc))
+            out = root / "chosen"
+            command = [sys.executable, str(ROOT / "scripts/ksv_calibrate.py"),
+                       "--measurements", str(measurements),
+                       "--plumed", str(source), "--output", str(out)]
+            run = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            saved = {p.name: p.read_bytes() for p in out.iterdir()}
+            self.assertIn("KAPPA=3", (out / "plumed.dat").read_text())
+            self.assertEqual(source.read_text(), original)
+            repeat = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(repeat.returncode, 0)
+            self.assertEqual(saved, {p.name: p.read_bytes() for p in out.iterdir()})
+            source.write_text(original + "# edited\n")
+            mismatch = subprocess.run(command[:-1] + [str(root / "invalid")],
+                                      capture_output=True, text=True)
+            self.assertNotEqual(mismatch.returncode, 0)
+            self.assertFalse((root / "invalid").exists())
 
     def test_render_preserves_definition_and_comments(self):
         line = ("sa: VORONOI_COORDINATION KSV CENTERS=1 ASSIGNED=2 "

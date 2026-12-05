@@ -18,7 +18,7 @@ ENVIRONMENT = {"PLUMED_NUM_THREADS", "OMP_WAIT_POLICY"}
 
 
 def positive(value):
-    return isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
 def validate_options(options, environment):
@@ -48,11 +48,13 @@ def choose(document):
         if not isinstance(identity.get(field), str) or not identity[field]:
             raise ValueError("Missing measurement identity: " + field)
     rows = {}
+    seen = set()
     samples = None
     for candidate in document["candidates"]:
         name = candidate["name"]
-        if name in rows:
+        if name in seen:
             raise ValueError("Duplicate candidate name")
+        seen.add(name)
         validate_options(candidate["options"], candidate.get("environment", {}))
         if candidate.get("identity") != identity:
             raise ValueError("Candidates must share chemical, hardware and run identities")
@@ -61,7 +63,7 @@ def choose(document):
             continue
         errors = [validation.get("max_abs_cv_error"),
                   validation.get("max_abs_derivative_virial_error")]
-        if any(not isinstance(x, (int, float)) or not math.isfinite(x) or x < 0
+        if any(type(x) not in (int, float) or not math.isfinite(x) or x < 0
                for x in errors):
             raise ValueError("Missing or non-finite qualification errors")
         if errors[0] > 1e-8 or errors[1] > 1e-7:
@@ -88,10 +90,18 @@ def choose(document):
     ratios = [ref["by_pair"][i] / best["by_pair"][i] for i in sorted(samples)]
     # A finite screen cannot establish a universal optimum. Demand improvement
     # in every paired trial and at least 5% median gain before changing baseline.
-    promote = min(ratios) > 1.0 and statistics.median(ratios) >= 1.05
-    selected = fastest if promote else baseline
+    eligible = []
+    for name, row in rows.items():
+        paired = [ref["by_pair"][i] / row["by_pair"][i]
+                  for i in sorted(samples)]
+        if min(paired) > 1.0 and statistics.median(paired) >= 1.05:
+            eligible.append(name)
+    selected = min(eligible, key=lambda name: (rows[name]["median"], name)) if eligible else baseline
+    promote = selected != baseline
     return dict(selected=selected, fastest_observed=fastest,
                 paired_baseline_over_fastest=ratios,
+                paired_baseline_over_selected=[ref["by_pair"][i] / rows[selected]["by_pair"][i]
+                                              for i in sorted(samples)],
                 reason="consistent_paired_gain" if promote else "retain_within_noise",
                 candidate=rows[selected]["candidate"],
                 medians_ms_per_step={name: row["median"] for name, row in rows.items()})
