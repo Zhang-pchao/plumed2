@@ -46,6 +46,7 @@
 #include <sstream>
 #include <cstring>
 #include <type_traits>
+#include <chrono>
 
 namespace PLMD {
 namespace gpu_voronoi {
@@ -55,6 +56,18 @@ using CUDAHELPERS::cudaCheck;
 using CUDAHELPERS::deviceBuffer;
 using CUDAHELPERS::pinnedBuffer;
 using CUDAHELPERS::warpMask;
+
+// Inclusive host wall time: nested stages must not be added to their parent.
+// These counters do not add CUDA synchronization or change kernel scheduling.
+class HostWallTimer {
+  double& total_;
+  std::chrono::steady_clock::time_point start_=std::chrono::steady_clock::now();
+public:
+  explicit HostWallTimer(double& total): total_(total) {}
+  ~HostWallTimer() {
+    total_+=std::chrono::duration<double>(std::chrono::steady_clock::now()-start_).count();
+  }
+};
 
 constexpr int denseThreads=128;
 constexpr int neighborThreads=32;
@@ -451,6 +464,8 @@ protected:
   // the parameters of the last forward pass, used also by backward
   Data data_;
   bool useNeighbors_=false;
+  double distanceSeconds_=0.0;
+  double backwardSeconds_=0.0;
 
   void allocate() {
     CUDAHELPERS::deviceGuard guard(device_);
@@ -622,6 +637,7 @@ public:
 
   void distanceRows(const std::vector<unsigned>& selection, unsigned firstSize,
                     const std::vector<double>& defects, std::vector<DistanceRow>& rows) override {
+    HostWallTimer timer(distanceSeconds_);
     CUDAHELPERS::deviceGuard guard(device_);
     distanceSelection_.resize(selection.size());
     distanceRows_.resize(selection.size());
@@ -950,6 +966,8 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
   size_t pairs_=0;
   int blocks_=0;
   unsigned long epochs_=0, localColumns_=0, fullColumns_=0;
+  unsigned long forwardCalls_=0;
+  double forwardSeconds_=0.0, epochSeconds_=0.0, monitorSeconds_=0.0, eventSeconds_=0.0;
   bool useEvents_=false;
   colvar::ReactiveVoronoiCertificateEvents events_;
   deviceBuffer<int> workColumns_;
@@ -968,6 +986,7 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
   }
 
   void rebuild(const double* x, double skin, double radius, double blockLength, double guard) {
+    HostWallTimer timer(epochSeconds_);
     const int nc=numCenters_,na=numAssigned_;
     const bool local=radius>0;
     std::array<long long,3> counts{{1,1,1}};
@@ -1217,7 +1236,11 @@ public:
     out<<"epochs="<<epochs_<<" local_columns="<<localColumns_
        <<" full_columns="<<fullColumns_<<" last_candidate_pairs="<<pairs_
        <<" last_blocks="<<blocks_<<" displacement_events="<<events_.expired()
-       <<"; host epoch topology; displacement monitor="<<(useDeviceMonitor_ ? "CUDA" : "CPU");
+       <<"; host epoch topology; displacement monitor="<<(useDeviceMonitor_ ? "CUDA" : "CPU")
+       <<"; forward_calls="<<forwardCalls_<<" forward_seconds="<<forwardSeconds_
+       <<" epoch_seconds="<<epochSeconds_<<" monitor_seconds="<<monitorSeconds_
+       <<" event_seconds="<<eventSeconds_<<" distance_seconds="<<distanceSeconds_
+       <<" backward_seconds="<<backwardSeconds_;
     return out.str();
   }
   void activeCenters(std::vector<unsigned>& active) const override {
@@ -1230,6 +1253,8 @@ public:
   }
   void forwardEntmax(const double* x,const Pbc& box,bool pbc,double kappa,
                      double skin,double radius,double blockLength,bool events,bool deviceMonitor) override {
+    HostWallTimer timer(forwardSeconds_);
+    ++forwardCalls_;
     CUDAHELPERS::deviceGuard deviceGuard(device_);
     const int atoms=numCenters_+numAssigned_;
     data_.numCenters=numCenters_;
@@ -1251,6 +1276,7 @@ public:
       }
     }
     double maxCenter=0.,maxMovement=0.;
+    const auto monitorStart=std::chrono::steady_clock::now();
     if(deviceMonitor) {
       data_.positions=positions_.data();
       cudaCheck(cudaMemcpyAsync(positions_.data(),x,3*atoms*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax monitored positions");
@@ -1288,6 +1314,7 @@ public:
         }
       }
     }
+    monitorSeconds_+=std::chrono::duration<double>(std::chrono::steady_clock::now()-monitorStart).count();
     const double numericalGuard=128*DBL_EPSILON*scale;
     reset=reset || numericalGuard>referenceGuard_;
     if(reset) {
@@ -1309,6 +1336,7 @@ public:
     entmax_.events=events;
     entmax_.workCount=numAssigned_;
     if(events) {
+      HostWallTimer eventTimer(eventSeconds_);
       const bool changed=events_.advance(maxMovement);
       entmax_.workCount=events_.active().size();
       if((changed || reset) && entmax_.workCount) {
@@ -1376,6 +1404,7 @@ public:
   }
 
   void backward(const double* sensitivity,double* derivatives,double* virial) override {
+    HostWallTimer timer(backwardSeconds_);
     CUDAHELPERS::deviceGuard guard(device_);
     cudaCheck(cudaMemcpyAsync(sensitivity_.data(),sensitivity,numCenters_*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax sensitivities");
     cudaCheck(cudaMemsetAsync(pairDerivatives_.data(),0,3*pairs_*sizeof(double),stream_),"clear Entmax pair derivatives");

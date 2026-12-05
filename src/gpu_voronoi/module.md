@@ -166,3 +166,54 @@ sd: VORONOI_DISTANCE CENTERS=1,4 ASSIGNED=2,3,5,6 REFERENCE=2 GROUP1=1,4 KSV
 
 Use `BACKEND=CUDA` on both actions to explicitly select a qualified GPU.
 Use the same assignment/implementation options to share their assignment cache.
+
+
+## Measured KSV execution selection
+
+The center-count rule in the bare KSV preset is a fallback heuristic, not a
+measurement of the current machine. BACKEND=AUTO discovers support; it does not
+mean the fastest backend. For performance-sensitive runs, measure the complete
+MD engine, including PLUMED, CV derivatives and bias application, before choosing
+explicit execution options. A static-coordinate kernel benchmark omits epoch
+rebuilds and engine data transfers.
+
+The source-tree helper scripts/ksv_calibrate.py selects from a qualified,
+paired measurement table and writes a separate plumed.dat, environment.sh and
+selection.json. It does not launch MD or modify the original input. For example:
+
+    python scripts/ksv_calibrate.py --measurements trials.json --plumed original.dat --output calibrated
+
+Use schema 1 with an identity object containing chemical_signature,
+hardware_signature, runtime_signature, input_sha256 (SHA-256 of original.dat),
+and protocol. Each candidate repeats this identity and contains name, options,
+environment, validation, and trials. Set baseline to the candidate retained when
+differences are inconclusive. The only options accepted are BACKEND (CPU/CUDA),
+CERTIFICATE_SKIN, CERTIFICATE_RADIUS, and CERTIFICATE_BLOCK_LENGTH. Environment
+may set PLUMED_NUM_THREADS and OMP_WAIT_POLICY. Certificate lengths use the
+measured input's units.
+
+Each trials entry has a shared pair identifier and positive ms_per_step from
+the complete engine. At least three matched pairs are required. Validation has
+status=PASS, max_abs_cv_error and max_abs_derivative_virial_error against the
+same complete CV definition; the selector rejects candidates above 1e-8 and
+1e-7 respectively. Record the actual reference, frame selection, derivative
+units and checks outside this small table as part of the measurement evidence.
+These absolute limits are engineering gates, not scientific error estimates.
+Only a gain in every pair and at least 5% median improvement changes the
+baseline. This is a conservative finite screen, not a statistical proof of an
+optimum. Single-line KSV actions are required for unambiguous input rewriting.
+
+Keep kappa, score, assignment, groups, distance reduction, OPES settings, model,
+initial state, and timestep fixed throughout execution calibration. Increasing
+kappa changes the chemical CV and can create zero-gradient plateaus; it must
+not be used as an automatic speed adjustment during sampling. A new hardware,
+model, shape/density, or chemistry regime warrants a new calibration. The
+selected configuration is frozen before production and is reproducible from
+the recorded identities. No in-trajectory controller or hidden bias adaptation
+is introduced.
+
+CUDA Entmax logs include inclusive host wall-time counters for forward,
+monitoring, epoch construction, event scheduling, distance rows and backward
+derivatives. Epoch, monitor and event times are parts of forward, and CUDA/API
+wait times can overlap nested timers; do not add them as independent costs.
+The counters add no CUDA synchronization.
