@@ -1,0 +1,1 @@
+Test sparse MTS activation against a dense diagnostic consumer and independent trapezoidal bias work on a prescribed trajectory. All stride values 1, 2, 4, 8, 16 and 32 are checked, with changing local atom order. Dense monitoring must not change MD forces. Output is sampled only at common bias evaluation steps.
