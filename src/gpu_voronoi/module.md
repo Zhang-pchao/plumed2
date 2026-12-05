@@ -117,3 +117,51 @@ time. O(N) coordinate validity and displacement monitoring, occupancy gathering,
 and output transfer remain. It does not imply that the whole MD step touches
 only a reaction region. The option is experimental and disabled by default;
 compare against the independent full-reference and per-column paths.
+
+### Exact broad-phase reuse
+
+Assigned atoms in the same spatial cell reuse its sorted neighboring-cell query
+within an epoch. After the epoch coverage bound passes, candidates outside the
+radius sphere are removed as well: their distance is at least R at the epoch,
+so the existing 4*skin bound proves zero support throughout that epoch.
+This changes neither the normalization nor the candidate-fallback condition.
+The CPU path similarly reuses cell queries within one coordinate evaluation;
+its current-coordinate proof is applied before removing radial noncandidates.
+
+### Opt-in KSV preset and device monitoring
+
+`KSV` on the existing `VORONOI_COORDINATION`, `VORONOI_DISTANCE`, and
+`VORONOI_POSITION` actions selects linear Entmax15, kappa 3 inverse Angstrom,
+exact spatial certificates, block grouping, monotone expiry events, and CUDA
+displacement monitoring when a CUDA backend is selected.
+`VORONOI_DISTANCE` selects `SPARSE_PAIR` unless a reduction is supplied.
+Atom groups, reference occupancies, coordination power/coefficients and OPES
+parameters remain chemical-model inputs and must be supplied explicitly.
+Without `KSV`, existing Softmax/CPU/pair defaults are unchanged.
+
+The provisional backend heuristic selects CPU below 4096 centers and AUTO
+otherwise. AUTO checks capability, not measured speed. An explicit BACKEND
+always wins. CPU uses skin 0.2 Angstrom and radius 3 Angstrom; CUDA/AUTO uses
+0.35 and 3.5 Angstrom, respectively. Block length is 3 Angstrom. These physical
+values are converted to input length units; natural units require explicit
+options instead of the preset. Explicit numerical parameters override the
+preset and retain their usual units. Incompatible assignment/score fails.
+These are water-calibrated candidate settings, not universal optimal defaults.
+
+`CERTIFICATE_DEVICE` optionally moves displacement and coordinate-scale checks
+to CUDA. All atoms are checked each evaluation; only block summaries return to
+the host. The host still selects epoch rebuilds and advances the monotone event
+queue, and builds topology on expiry. CPU ignores this device implementation
+choice and retains the same exact native certificates. This option does not
+change the CV or remove the host interface; its performance must be measured.
+
+Example (input coordinates and parameters in Angstrom):
+
+```plumed
+UNITS LENGTH=A
+sa: VORONOI_COORDINATION CENTERS=1,4 ASSIGNED=2,3,5,6 REFERENCE=2 POWER=2 KSV
+sd: VORONOI_DISTANCE CENTERS=1,4 ASSIGNED=2,3,5,6 REFERENCE=2 GROUP1=1,4 KSV
+```
+
+Use `BACKEND=CUDA` on both actions to explicitly select a qualified GPU.
+Use the same assignment/implementation options to share their assignment cache.

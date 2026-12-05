@@ -18,7 +18,7 @@ struct System {
   std::array<double,9> box{{9,0,0,0,10,0,0,0,11}}, virial{};
   std::array<double,5> values{};
   double energy=0;
-  System(std::string options, bool shared, bool nopbc, unsigned id, bool fourier=false, std::string fourierExtra="", bool gpu=true) {
+  System(std::string options, bool shared, bool nopbc, unsigned id, bool fourier=false, std::string fourierExtra="", bool gpu=true, std::string units="") {
     int precision=8, atoms=12;
     double dt=.00025;
     p.cmd("setRealPrecision",&precision);
@@ -32,8 +32,11 @@ struct System {
     const auto read=[&](const std::string& line) {
       p.cmd("readInputLine",line.c_str());
     };
+    if(!units.empty()) {
+      read("UNITS LENGTH="+units);
+    }
     read("a: VORONOI_COORDINATION"+common+options+mode+" POWER=2");
-    read("b: VORONOI_DISTANCE"+common+options+mode+" GROUP1=1,2,3,4 REDUCTION="+(shared && options.find("ENTMAX15")!=std::string::npos ? "SPARSE_PAIR" : "PAIR"));
+    read("b: VORONOI_DISTANCE"+common+options+mode+" GROUP1=1,2,3,4"+(options.find("KSV")!=std::string::npos ? "" : " REDUCTION="+std::string(shared && options.find("ENTMAX15")!=std::string::npos ? "SPARSE_PAIR" : "PAIR")));
     read("c: VORONOI_DISTANCE"+common+options+mode+" GROUP1=1,2,3,4 REDUCTION="+(fourier ? "FOURIER FOURIER_EPS="+(fourierExtra.empty() ? std::string("0.01") : fourierExtra) : "DIPOLE DIPOLE_EPS=0.001"));
     // Different normalization/score on the same atoms must not share assignment results.
     read("d: VORONOI_COORDINATION"+common+mode+" KAPPA=2 POWER=2");
@@ -64,8 +67,35 @@ struct System {
 int main() {
   unsigned id=0;
   double fd=0,vd=0,sharing=0;
+  // Physical defaults are invariant under input length units. Compare each
+  // preset against its fully explicit expansion, including sparse reduction.
+  for(const bool gpu: {false,true}) {
+    for(const std::string unit: {"nm","A"}) {
+      const std::string expansion=unit=="A" ?
+        " KAPPA=3 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_SKIN="+std::string(gpu ? "0.35" : "0.2")+" CERTIFICATE_RADIUS="+(gpu ? "3.5" : "3")+" CERTIFICATE_BLOCK_LENGTH=3" :
+        " KAPPA=30 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_SKIN="+std::string(gpu ? "0.035" : "0.02")+" CERTIFICATE_RADIUS="+(gpu ? "0.35" : "0.3")+" CERTIFICATE_BLOCK_LENGTH=0.3";
+      System preset(" KSV",true,false,id++,false,"",gpu,unit);
+      System explicitOptions(expansion,true,false,id++,false,"",gpu,unit);
+      for(double& value:preset.x) { value*=0.1; }
+      for(double& value:preset.box) { value*=0.1; }
+      explicitOptions.x=preset.x;
+      explicitOptions.box=preset.box;
+      for(int frame=0; frame<4; ++frame) {
+        preset.x[12]+=.003;
+        if(frame==2) { preset.x[13]+=preset.box[4]; }
+        if(frame==3) { preset.box[0]*=1.001; }
+        explicitOptions.x=preset.x;
+        explicitOptions.box=preset.box;
+        preset.evaluate(frame); explicitOptions.evaluate(frame);
+        for(unsigned j=0; j<36; ++j) { sharing=std::max(sharing,std::abs(preset.f[j]-explicitOptions.f[j])); }
+        for(unsigned j=0; j<5; ++j) { sharing=std::max(sharing,std::abs(preset.values[j]-explicitOptions.values[j])); }
+        for(unsigned j=0; j<9; ++j) { sharing=std::max(sharing,std::abs(preset.virial[j]-explicitOptions.virial[j])); }
+      }
+    }
+  }
+
   for(const std::string cfg: {
-        " KAPPA=2 ASSIGNMENT=ENTMAX15", " KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08", " KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS=3", " KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS=3"
+        " KAPPA=3 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_DEVICE CERTIFICATE_EVENTS CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.35 CERTIFICATE_RADIUS=3.5", " KAPPA=3 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_DEVICE CERTIFICATE_SKIN=0.2 CERTIFICATE_RADIUS=3", " KAPPA=3 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.35 CERTIFICATE_RADIUS=3.5", " KAPPA=3 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_SKIN=0.2 CERTIFICATE_RADIUS=6", " KAPPA=2 ASSIGNMENT=ENTMAX15", " KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08", " KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS=3", " KAPPA=2 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_BLOCK_LENGTH=3 CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS=3"
       }) {
     for(const bool nopbc: {
           false,true

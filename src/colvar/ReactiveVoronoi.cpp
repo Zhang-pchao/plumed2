@@ -257,7 +257,8 @@ protected:
   double kappa_;
   std::string score_="LINEAR", assignmentMethod_="SOFTMAX";
   double sigma_=0.0;
-  bool certified_=false, certificateEvents_=false;
+  bool ksvPreset_=false;
+  bool certified_=false, certificateEvents_=false, certificateDevice_=false;
   ReactiveVoronoiCertificateEvents events_;
   double eventsGuard_=0;
   double certificateSkin_=0.0, certificateRadius_=0.0, certificateBlockLength_=0.0;
@@ -322,16 +323,18 @@ void SoftVoronoiBase::registerCommonKeywords(Keywords& keys) {
   keys.add("atoms","ASSIGNED","Atoms that are distributed over CENTERS");
   keys.add("optional","KAPPA","Positive sharpness in inverse length units; required for SCORE=LINEAR");
   keys.add("compulsory","SCORE","LINEAR","Distance score: LINEAR or GAUSSIAN");
-  keys.add("compulsory","ASSIGNMENT","SOFTMAX","Probability map: SOFTMAX or ENTMAX15");
+  keys.add("optional","ASSIGNMENT","Probability map: SOFTMAX (legacy default) or ENTMAX15 (KSV preset)");
+  keys.addFlag("KSV",false,"Opt-in physical-unit-aware Entmax15 preset with exact spatial and temporal certificates; legacy defaults are unchanged without this flag");
   keys.add("optional","CERTIFICATE_BLOCK_LENGTH","Positive spatial block length for two-level saturation certificates; zero disables; requires CERTIFIED");
   keys.add("optional","CERTIFICATE_RADIUS","Initial local support radius in length units; zero (default) scans all centers; requires CERTIFIED");
   keys.addFlag("CERTIFICATE_EVENTS",false,"Use observed-displacement expiry events for exact certificates; requires CERTIFIED");
+  keys.addFlag("CERTIFICATE_DEVICE",false,"Compute CUDA displacement monitoring on the device; requires CERTIFIED; CPU keeps its native monitor");
   keys.addFlag("CERTIFIED",false,"Use exact saturation certificates for LINEAR ENTMAX15 assignments");
   keys.add("optional","CERTIFICATE_SKIN","Positive maximum displacement before certificate rebuild, in length units; requires CERTIFIED");
   keys.add("optional","SIGMA","Positive Gaussian width in length units; required for SCORE=GAUSSIAN");
   keys.add("compulsory","REFERENCE",
            "One intended occupancy broadcast to all CENTERS, or one value per CENTER in CENTERS order");
-  keys.add("compulsory","BACKEND","CPU","Assignment backend: CPU, CUDA, or opt-in AUTO detection");
+  keys.add("optional","BACKEND","Assignment backend: CPU (legacy default), CUDA, or AUTO; KSV chooses CPU below 4096 centers and AUTO otherwise");
   keys.addFlag("NO_SHARE",false,"Disable instance-local reuse of compatible assignment calculations");
   keys.addFlag("SERIAL",false,"Perform the calculation redundantly on each rank for debugging");
   keys.addFlag("NLIST",false,"Use an approximate neighbor-list truncation of the assignment candidates");
@@ -531,6 +534,26 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
     }
   }
 
+  parseFlag("KSV",ksvPreset_);
+  if(ksvPreset_) {
+    if(usingNaturalUnits()) {
+      error("KSV preset requires physical length units; use explicit ENTMAX15 options for natural units");
+    }
+    assignmentMethod_="ENTMAX15";
+    backend_=centers_.size()<4096 ? "CPU" : "AUTO";
+    kappa_=30.0*getUnits().getLength();
+  }
+  parse("BACKEND",backend_);
+  std::transform(backend_.begin(),backend_.end(),backend_.begin(),
+  [](const char value) {
+    return static_cast<char>(std::toupper(static_cast<unsigned char>(value)));
+  });
+  if(ksvPreset_) {
+    const double nm=1.0/getUnits().getLength();
+    certificateSkin_=(backend_=="CPU" ? 0.02 : 0.035)*nm;
+    certificateRadius_=(backend_=="CPU" ? 0.3 : 0.35)*nm;
+    certificateBlockLength_=0.3*nm;
+  }
   parse("SCORE",score_);
   parse("ASSIGNMENT",assignmentMethod_);
   if(score_!="LINEAR" && score_!="GAUSSIAN") {
@@ -539,10 +562,22 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
   if(assignmentMethod_!="SOFTMAX" && assignmentMethod_!="ENTMAX15") {
     error("ASSIGNMENT must be SOFTMAX or ENTMAX15");
   }
+  if(ksvPreset_ && (assignmentMethod_!="ENTMAX15" || score_!="LINEAR")) {
+    error("KSV requires ASSIGNMENT=ENTMAX15 SCORE=LINEAR");
+  }
   parse("KAPPA",kappa_);
   parse("SIGMA",sigma_);
   parseFlag("CERTIFIED",certified_);
   parseFlag("CERTIFICATE_EVENTS",certificateEvents_);
+  parseFlag("CERTIFICATE_DEVICE",certificateDevice_);
+  if(ksvPreset_) {
+    certified_=true;
+    certificateEvents_=true;
+    certificateDevice_=true;
+  }
+  if(certificateDevice_ && !certified_) {
+    error("CERTIFICATE_DEVICE requires CERTIFIED");
+  }
   if(certificateEvents_ && !certified_) {
     error("CERTIFICATE_EVENTS requires CERTIFIED");
   }
@@ -592,11 +627,6 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
   parseVector("REFERENCE",reference_);
   broadcastOrCheck(reference_,centers_.size(),"REFERENCE");
 
-  parse("BACKEND",backend_);
-  std::transform(backend_.begin(),backend_.end(),backend_.begin(),
-  [](const char value) {
-    return static_cast<char>(std::toupper(static_cast<unsigned char>(value)));
-  });
   if(backend_!="CPU" && backend_!="CUDA" && backend_!="AUTO") {
     error("BACKEND must be CPU, CUDA or AUTO");
   }
@@ -609,6 +639,10 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
   parseFlag("NOPBC",noPbc);
   pbc_=!noPbc;
 
+  if(ksvPreset_) {
+    log.printf("  KSV preset: kappa=%g skin=%g radius=%g block=%g backend=%s; exact certificate fallback enabled\n",
+               kappa_,certificateSkin_,certificateRadius_,certificateBlockLength_,backend_.c_str());
+  }
   bool useNeighborList=false;
   double neighborCutoff=0.0;
   double neighborSkin=0.0;
@@ -705,6 +739,7 @@ void SoftVoronoiBase::finishSetup(const std::string& displayName) {
           other->certificateRadius_==certificateRadius_ &&
           other->certificateBlockLength_==certificateBlockLength_ &&
           other->certificateEvents_==certificateEvents_ &&
+          other->certificateDevice_==certificateDevice_ &&
           std::tie(other->neighborCutoff_,other->neighborSkin_)==
           std::tie(neighborCutoff_,neighborSkin_) &&
           (certified_ || other->neighborList_->getStride()==neighborList_->getStride()) &&
@@ -1016,7 +1051,7 @@ std::shared_ptr<ReactiveVoronoiBackend> SoftVoronoiBase::cudaContext() {
   }
   const std::string device="device "+std::to_string(context->device());
   logBackend("CUDA",device+(assignmentMethod_=="ENTMAX15" ?
-                            "; Entmax15 assignment and derivatives; host epoch topology/monitor" :
+                            "; Entmax15 assignment and derivatives; host epoch topology; monitor reported in statistics" :
                             neighborCutoff_>0 ? "; NLIST assignment and assignment derivatives" :
                             "; assignment and assignment derivatives"));
   return context;
@@ -1194,6 +1229,10 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
       }
     }
   }
+  // Reuse sorted cell neighborhoods within this evaluation. Geometry and
+  // support are still evaluated for each assigned atom at current positions.
+  std::unordered_map<Cell,std::vector<unsigned>,CellHash> neighborhoods;
+  neighborhoods.reserve(centers_.size());
   const auto getColumn=[&](const unsigned j, double& outsideLowerBound) {
     std::vector<PairData> column;
     outsideLowerBound=std::numeric_limits<double>::infinity();
@@ -1202,42 +1241,48 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
       if(useLocal) {
         std::vector<unsigned> candidates;
         candidates.reserve(64);
-        std::array<std::array<int,3>,3> axisCells{};
-        std::array<unsigned,3> axisCounts{};
-        for(unsigned axis=0; axis<3; ++axis) {
-          for(int offset=-1; offset<=1; ++offset) {
-            int index=home[axis]+offset;
-            if(pbc_) {
-              index=(index+cellCounts[axis])%cellCounts[axis];
-            }
-            bool found=false;
-            for(unsigned k=0; k<axisCounts[axis]; ++k) {
-              found=found || axisCells[axis][k]==index;
-            }
-            if(!found) {
-              axisCells[axis][axisCounts[axis]++]=index;
+        const auto cached=neighborhoods.find(home);
+        if(cached!=neighborhoods.end()) {
+          candidates=cached->second;
+        } else {
+          std::array<std::array<int,3>,3> axisCells{};
+          std::array<unsigned,3> axisCounts{};
+          for(unsigned axis=0; axis<3; ++axis) {
+            for(int offset=-1; offset<=1; ++offset) {
+              int index=home[axis]+offset;
+              if(pbc_) {
+                index=(index+cellCounts[axis])%cellCounts[axis];
+              }
+              bool found=false;
+              for(unsigned k=0; k<axisCounts[axis]; ++k) {
+                found=found || axisCells[axis][k]==index;
+              }
+              if(!found) {
+                axisCells[axis][axisCounts[axis]++]=index;
+              }
             }
           }
-        }
-        for(unsigned dx=0; dx<axisCounts[0]; ++dx) {
-          for(unsigned dy=0; dy<axisCounts[1]; ++dy) {
-            for(unsigned dz=0; dz<axisCounts[2]; ++dz) {
-              const Cell cell= {{axisCells[0][dx],axisCells[1][dy],axisCells[2][dz]}};
-              if(useDense) {
-                for(unsigned i=denseHeads[cellIndex(cell)]; i!=missing; i=denseNext[i]) {
-                  candidates.push_back(i);
-                }
-              } else {
-                const auto found=cells.find(cell);
-                if(found!=cells.end()) {
-                  candidates.insert(candidates.end(),found->second.begin(),found->second.end());
+          for(unsigned dx=0; dx<axisCounts[0]; ++dx) {
+            for(unsigned dy=0; dy<axisCounts[1]; ++dy) {
+              for(unsigned dz=0; dz<axisCounts[2]; ++dz) {
+                const Cell cell= {{axisCells[0][dx],axisCells[1][dy],axisCells[2][dz]}};
+                if(useDense) {
+                  for(unsigned i=denseHeads[cellIndex(cell)]; i!=missing; i=denseNext[i]) {
+                    candidates.push_back(i);
+                  }
+                } else {
+                  const auto found=cells.find(cell);
+                  if(found!=cells.end()) {
+                    candidates.insert(candidates.end(),found->second.begin(),found->second.end());
+                  }
                 }
               }
             }
           }
+          // Keep the complete-reference summation order, independent of cells.
+          std::sort(candidates.begin(),candidates.end());
+          neighborhoods.emplace(home,candidates);
         }
-        // Keep the complete-reference summation order, independent of cells.
-        std::sort(candidates.begin(),candidates.end());
         double nearest=std::numeric_limits<double>::infinity();
         column.reserve(candidates.size());
         for(const unsigned i: candidates) {
@@ -1248,6 +1293,9 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
         // bound fails, the complete reference is used, never truncated weights.
         if(nearest+2.0/kappa_+guard<certificateRadius_) {
           outsideLowerBound=certificateRadius_;
+          column.erase(std::remove_if(column.begin(),column.end(),[&](const PairData& pair) {
+            return pair.length>=certificateRadius_;
+          }),column.end());
           ++localColumns_;
           return column;
         }
@@ -1463,7 +1511,7 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeAssignment(const bool wait) 
         }
         entmax->forwardEntmax(positions.data(),getPbc(),pbc_,kappa_,
                               certified_ ? certificateSkin_ : 0.0,
-                              certificateRadius_,certificateBlockLength_,certificateEvents_);
+                              certificateRadius_,certificateBlockLength_,certificateEvents_,certificateDevice_);
       } else if(neighborCutoff_>0) {
         const double cutoff=filterCandidatePairs_ ? neighborCutoff_ :
                             std::numeric_limits<double>::infinity();
@@ -2895,7 +2943,7 @@ void VoronoiDistance::registerKeywords(Keywords& keys) {
   keys.addDOI("10.1021/acs.langmuir.4c05004");
   keys.addDOI("10.1021/acs.jctc.5c00705");
   registerCommonKeywords(keys);
-  keys.add("compulsory","REDUCTION","PAIR","PAIR, SPARSE_PAIR (Entmax only), CHORD_PAIR, DIPOLE or FOURIER (complete neutral pool)");
+  keys.add("optional","REDUCTION","PAIR (legacy default), SPARSE_PAIR (KSV preset), CHORD_PAIR, DIPOLE or FOURIER (complete neutral pool)");
   keys.add("optional","CHORD_EPS","Positive chord-distance regularizer in length units (default 0.01); CHORD_PAIR only");
   keys.add("optional","FOURIER_EPS","Positive norm regularizer in length units (default 0.01); FOURIER only");
   keys.add("optional","DIPOLE_EPS","Positive norm regularizer in length units (default 1e-6); DIPOLE only");
@@ -2907,6 +2955,9 @@ void VoronoiDistance::registerKeywords(Keywords& keys) {
 VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
   Action(ao),
   SoftVoronoiBase(ao) {
+  if(ksvPreset_) {
+    reduction_="SPARSE_PAIR";
+  }
   parse("REDUCTION",reduction_);
   if(reduction_!="PAIR" && reduction_!="SPARSE_PAIR" && reduction_!="DIPOLE" && reduction_!="FOURIER" && reduction_!="CHORD_PAIR") {
     error("REDUCTION must be PAIR, SPARSE_PAIR, CHORD_PAIR, DIPOLE or FOURIER");

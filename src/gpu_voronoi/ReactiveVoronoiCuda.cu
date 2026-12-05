@@ -697,6 +697,52 @@ struct EntmaxData {
   unsigned* active;
 };
 
+// Device monitor reduces per-atom displacement and coordinate scale. Only block
+// summaries return to the host, where epoch topology is still rebuilt exactly.
+// No atom can skip its displacement check; an expired global event stays expired.
+__global__ void entmaxMonitor(Data d, const double* reference, bool haveReference,
+                              double* movement, double* summary) {
+  __shared__ double partial[4][128];
+  const int lane=threadIdx.x, atom=blockIdx.x*blockDim.x+lane;
+  double scale=0, squared=0, bad=0;
+  if(atom<d.numCenters+d.numAssigned) {
+    for(int k=0; k<3; ++k) {
+      const double value=d.positions[3*atom+k];
+      if(!isfinite(value)) {
+        bad=1;
+      }
+      scale=fmax(scale,fabs(value));
+      if(haveReference) {
+        double dx=value-reference[3*atom+k];
+        if(d.pbc) {
+          dx=Tools::pbc(__dmul_rn(dx,d.inverseBox[k]))*d.box[k];
+        }
+        squared+=dx*dx;
+      }
+    }
+    movement[atom]=sqrt(squared);
+  }
+  const double motion=sqrt(squared);
+  partial[0][lane]=atom<d.numCenters ? motion : 0;
+  partial[1][lane]=motion;
+  partial[2][lane]=scale;
+  partial[3][lane]=bad;
+  __syncthreads();
+  for(int stride=64; stride; stride/=2) {
+    if(lane<stride) {
+      for(int k=0; k<4; ++k) {
+        partial[k][lane]=fmax(partial[k][lane],partial[k][lane+stride]);
+      }
+    }
+    __syncthreads();
+  }
+  if(!lane) {
+    for(int k=0; k<4; ++k) {
+      summary[4*blockIdx.x+k]=partial[k][0];
+    }
+  }
+}
+
 __global__ void entmaxBlocks(EntmaxData d, int blocks) {
   const int b=blockIdx.x*blockDim.x+threadIdx.x;
   if(b>=blocks) {
@@ -891,6 +937,9 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
   bool referencePbc_=false;
   double referenceKappa_=0,referenceSkin_=0,referenceRadius_=0,referenceBlock_=0,referenceGuard_=0;
   deviceBuffer<double> weights_,scores_,pairDerivatives_,movement_;
+  deviceBuffer<double> deviceReference_,monitorSummary_;
+  pinnedBuffer<double> hostMonitorSummary_;
+  bool useDeviceMonitor_=false;
   deviceBuffer<int> support_,supportCount_,blockAccepted_;
   deviceBuffer<char> topology_;
   pinnedBuffer<char> hostTopology_;
@@ -954,41 +1003,55 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
         cells[locate(c)].push_back(c);
       }
     }
+    // Assigned atoms in the same cell share the sorted broad-phase query.
+    // Cache only this epoch's topology, never current distances or weights.
+    std::unordered_map<Cell,std::vector<int>,Hash> neighborhoods;
+    neighborhoods.reserve(std::min(nc,na));
     std::vector<int> offsets(na+1),centers,owners(na),byColumn(na,-1);
     std::vector<double> margins(na),separations(na);
     for(int a=0; a<na; ++a) {
       std::vector<int> candidates;
       if(local) {
         const auto home=locate(nc+a);
-        std::vector<Cell> visited;
-        for(int i=-1; i<=1; ++i) {
-          for(int j=-1; j<=1; ++j) {
-            for(int k=-1; k<=1; ++k) {
-              Cell cell{{home[0]+i,home[1]+j,home[2]+k}};
-              if(data_.pbc) {
-                for(int axis=0; axis<3; ++axis) {
-                  cell[axis]=(cell[axis]+counts[axis])%counts[axis];
+        const auto cached=neighborhoods.find(home);
+        if(cached!=neighborhoods.end()) {
+          candidates=cached->second;
+        } else {
+          std::vector<Cell> visited;
+          for(int i=-1; i<=1; ++i) {
+            for(int j=-1; j<=1; ++j) {
+              for(int k=-1; k<=1; ++k) {
+                Cell cell{{home[0]+i,home[1]+j,home[2]+k}};
+                if(data_.pbc) {
+                  for(int axis=0; axis<3; ++axis) {
+                    cell[axis]=(cell[axis]+counts[axis])%counts[axis];
+                  }
                 }
-              }
-              if(std::find(visited.begin(),visited.end(),cell)!=visited.end()) {
-                continue;
-              }
-              visited.push_back(cell);
-              const auto found=cells.find(cell);
-              if(found!=cells.end()) {
-                candidates.insert(candidates.end(),found->second.begin(),found->second.end());
+                if(std::find(visited.begin(),visited.end(),cell)!=visited.end()) {
+                  continue;
+                }
+                visited.push_back(cell);
+                const auto found=cells.find(cell);
+                if(found!=cells.end()) {
+                  candidates.insert(candidates.end(),found->second.begin(),found->second.end());
+                }
               }
             }
           }
+          std::sort(candidates.begin(),candidates.end());
+          neighborhoods.emplace(home,candidates);
         }
-        std::sort(candidates.begin(),candidates.end());
       }
+      std::vector<double> candidateDistances;
       double first=INFINITY,second=INFINITY;
       int owner=0;
       const auto inspect=[&]() {
         first=second=INFINITY;
+        candidateDistances.clear();
+        candidateDistances.reserve(candidates.size());
         for(const int c:candidates) {
           const double r=hostDistance(x,c,x,nc+a);
+          candidateDistances.push_back(r);
           if(!std::isfinite(r) || r<=DBL_EPSILON || !std::isfinite(data_.kappa*r)) {
             throw colvar::ReactiveVoronoiBackend::InvalidPair(c,a,"invalid Entmax epoch separation or score");
           }
@@ -1006,6 +1069,15 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
       // can reduce an omitted-vs-nearest distance gap by at most 4*skin.
       if(local && first+2/data_.kappa+4*skin+guard<radius) {
         second=std::min(second,radius);
+        // The same coverage bound proves that centers outside the sphere
+        // cannot enter support anywhere in this epoch. Keep center order.
+        size_t kept=0;
+        for(size_t p=0; p<candidates.size(); ++p) {
+          if(candidateDistances[p]<radius) {
+            candidates[kept++]=candidates[p];
+          }
+        }
+        candidates.resize(kept);
         ++localColumns_;
       } else {
         candidates.resize(nc);
@@ -1126,6 +1198,9 @@ public:
     ReactiveVoronoiCuda(centers,assigned,device) {
     CUDAHELPERS::deviceGuard guard(device_);
     movement_.resize(centers+assigned);
+    deviceReference_.resize(3*(centers+assigned));
+    monitorSummary_.resize(4*((centers+assigned+127)/128));
+    hostMonitorSummary_.resize(4*((centers+assigned+127)/128));
     supportCount_.resize(assigned);
     active_.resize(centers);
     hostActive_.resize(centers);
@@ -1142,7 +1217,7 @@ public:
     out<<"epochs="<<epochs_<<" local_columns="<<localColumns_
        <<" full_columns="<<fullColumns_<<" last_candidate_pairs="<<pairs_
        <<" last_blocks="<<blocks_<<" displacement_events="<<events_.expired()
-       <<"; host epoch topology and displacement monitor";
+       <<"; host epoch topology; displacement monitor="<<(useDeviceMonitor_ ? "CUDA" : "CPU");
     return out.str();
   }
   void activeCenters(std::vector<unsigned>& active) const override {
@@ -1154,7 +1229,7 @@ public:
     }
   }
   void forwardEntmax(const double* x,const Pbc& box,bool pbc,double kappa,
-                     double skin,double radius,double blockLength,bool events) override {
+                     double skin,double radius,double blockLength,bool events,bool deviceMonitor) override {
     CUDAHELPERS::deviceGuard deviceGuard(device_);
     const int atoms=numCenters_+numAssigned_;
     data_.numCenters=numCenters_;
@@ -1162,15 +1237,10 @@ public:
     data_.pbc=pbc;
     data_.kappa=kappa;
     double scale=std::max(1.,1/kappa);
-    for(int i=0; i<3*atoms; ++i) {
-      if(!std::isfinite(x[i])) {
-        throw std::runtime_error("Entmax encountered non-finite coordinates");
-      }
-      scale=std::max(scale,std::abs(x[i]));
-    }
     bool reset=skin==0 || referencePositions_.empty() || referencePbc_!=pbc ||
                referenceKappa_!=kappa || referenceSkin_!=skin || referenceRadius_!=radius ||
-               referenceBlock_!=blockLength || useEvents_!=events;
+               referenceBlock_!=blockLength || useEvents_!=events || useDeviceMonitor_!=deviceMonitor;
+    useDeviceMonitor_=deviceMonitor;
     useEvents_=events;
     for(int k=0; k<3; ++k) {
       data_.box[k]=box.getBox()(k,k);
@@ -1180,15 +1250,41 @@ public:
         scale=std::max(scale,data_.box[k]);
       }
     }
-    movementHost_.assign(atoms,0.);
-    double maxCenter=0.;
-    if(!reset) {
-      for(int i=0; i<atoms; ++i) {
-        const double motion=hostDistance(referencePositions_.data(),i,x,i);
-        movementHost_[i]=motion;
-        reset=reset || motion>skin;
-        if(i<numCenters_) {
-          maxCenter=std::max(maxCenter,motion);
+    double maxCenter=0.,maxMovement=0.;
+    if(deviceMonitor) {
+      data_.positions=positions_.data();
+      cudaCheck(cudaMemcpyAsync(positions_.data(),x,3*atoms*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax monitored positions");
+      const int monitorBlocks=(atoms+127)/128;
+      entmaxMonitor<<<monitorBlocks,128,0,stream_>>>(data_,deviceReference_.data(),!reset,movement_.data(),monitorSummary_.data());
+      cudaCheck(cudaGetLastError(),"Entmax monitor kernel");
+      cudaCheck(cudaMemcpyAsync(hostMonitorSummary_.data(),monitorSummary_.data(),4*monitorBlocks*sizeof(double),cudaMemcpyDeviceToHost,stream_),"Entmax monitor summary");
+      cudaCheck(cudaStreamSynchronize(stream_),"wait Entmax monitor");
+      for(int b=0; b<monitorBlocks; ++b) {
+        maxCenter=std::max(maxCenter,hostMonitorSummary_[4*b]);
+        maxMovement=std::max(maxMovement,hostMonitorSummary_[4*b+1]);
+        scale=std::max(scale,hostMonitorSummary_[4*b+2]);
+        if(hostMonitorSummary_[4*b+3]) {
+          throw std::runtime_error("Entmax encountered non-finite coordinates");
+        }
+      }
+      reset=reset || maxMovement>skin;
+    } else {
+      for(int i=0; i<3*atoms; ++i) {
+        if(!std::isfinite(x[i])) {
+          throw std::runtime_error("Entmax encountered non-finite coordinates");
+        }
+        scale=std::max(scale,std::abs(x[i]));
+      }
+      movementHost_.assign(atoms,0.);
+      if(!reset) {
+        for(int i=0; i<atoms; ++i) {
+          const double motion=hostDistance(referencePositions_.data(),i,x,i);
+          movementHost_[i]=motion;
+          maxMovement=std::max(maxMovement,motion);
+          reset=reset || motion>skin;
+          if(i<numCenters_) {
+            maxCenter=std::max(maxCenter,motion);
+          }
         }
       }
     }
@@ -1197,8 +1293,14 @@ public:
     if(reset) {
       referenceGuard_=256*DBL_EPSILON*std::max(scale,skin);
       rebuild(x,skin,radius,blockLength,referenceGuard_);
-      std::fill(movementHost_.begin(),movementHost_.end(),0.);
+      if(deviceMonitor) {
+        cudaCheck(cudaMemcpyAsync(deviceReference_.data(),positions_.data(),3*atoms*sizeof(double),cudaMemcpyDeviceToDevice,stream_),"Entmax reference positions");
+        cudaCheck(cudaMemsetAsync(movement_.data(),0,atoms*sizeof(double),stream_),"reset Entmax device movement");
+      } else {
+        std::fill(movementHost_.begin(),movementHost_.end(),0.);
+      }
       maxCenter=0.;
+      maxMovement=0.;
     }
     // A few densely packed blocks leave almost all SMs idle on small systems.
     // Distribute independent columns/rows across single-warp blocks there;
@@ -1207,7 +1309,7 @@ public:
     entmax_.events=events;
     entmax_.workCount=numAssigned_;
     if(events) {
-      const bool changed=events_.advance(*std::max_element(movementHost_.begin(),movementHost_.end()));
+      const bool changed=events_.advance(maxMovement);
       entmax_.workCount=events_.active().size();
       if((changed || reset) && entmax_.workCount) {
         cudaCheck(cudaStreamSynchronize(stream_),"retire previous Entmax event upload");
@@ -1252,8 +1354,10 @@ public:
     entmax_.supportCount=supportCount_.data();
     entmax_.pairDerivatives=pairDerivatives_.data();
     entmax_.active=active_.data();
-    cudaCheck(cudaMemcpyAsync(positions_.data(),x,3*atoms*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax positions");
-    cudaCheck(cudaMemcpyAsync(movement_.data(),movementHost_.data(),atoms*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax movement");
+    if(!deviceMonitor) {
+      cudaCheck(cudaMemcpyAsync(positions_.data(),x,3*atoms*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax positions");
+      cudaCheck(cudaMemcpyAsync(movement_.data(),movementHost_.data(),atoms*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax movement");
+    }
     cudaCheck(cudaMemsetAsync(weights_.data(),0,pairs_*sizeof(double),stream_),"clear Entmax weights");
     cudaCheck(cudaMemsetAsync(invalid_.data(),0xff,sizeof(unsigned long long),stream_),"clear Entmax error");
     if(events) {

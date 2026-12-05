@@ -64,7 +64,7 @@ class ReactiveVoronoiEntmaxBackend {
 public:
   virtual ~ReactiveVoronoiEntmaxBackend() = default;
   virtual void forwardEntmax(const double*, const Pbc&, bool, double,
-                             double skin, double radius, double blockLength, bool events) = 0;
+                             double skin, double radius, double blockLength, bool events, bool deviceMonitor) = 0;
   virtual void activeCenters(std::vector<unsigned>&) const = 0;
   virtual std::string statistics() const = 0;
 };
