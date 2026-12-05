@@ -141,8 +141,9 @@ Without `KSV`, existing Softmax/CPU/pair defaults are unchanged.
 
 The provisional backend heuristic selects CPU below 4096 centers and AUTO
 otherwise. AUTO checks capability, not measured speed. An explicit BACKEND
-always wins. CPU uses skin 0.2 Angstrom and radius 3 Angstrom; CUDA/AUTO uses
-0.35 and 3.5 Angstrom, respectively. Block length is 3 Angstrom. These physical
+always wins. CPU uses skin 0.2 Angstrom and radius 2.5 Angstrom. CUDA/AUTO uses
+0.35 and 3.5 Angstrom below 4096 centers; at 4096 or more centers it uses
+1.0 and 6.0 Angstrom to amortize host epoch rebuilds. Block length is 3 Angstrom. These physical
 values are converted to input length units; natural units require explicit
 options instead of the preset. Explicit numerical parameters override the
 preset and retain their usual units. Incompatible assignment/score fails.

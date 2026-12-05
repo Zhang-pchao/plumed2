@@ -550,8 +550,9 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
   });
   if(ksvPreset_) {
     const double nm=1.0/getUnits().getLength();
-    certificateSkin_=(backend_=="CPU" ? 0.02 : 0.035)*nm;
-    certificateRadius_=(backend_=="CPU" ? 0.3 : 0.35)*nm;
+    const bool largeCuda=backend_!="CPU" && centers_.size()>=4096;
+    certificateSkin_=(backend_=="CPU" ? 0.02 : largeCuda ? 0.1 : 0.035)*nm;
+    certificateRadius_=(backend_=="CPU" ? 0.25 : largeCuda ? 0.6 : 0.35)*nm;
     certificateBlockLength_=0.3*nm;
   }
   parse("SCORE",score_);

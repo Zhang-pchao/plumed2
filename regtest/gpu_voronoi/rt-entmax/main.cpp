@@ -72,8 +72,8 @@ int main() {
   for(const bool gpu: {false,true}) {
     for(const std::string unit: {"nm","A"}) {
       const std::string expansion=unit=="A" ?
-        " KAPPA=3 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_SKIN="+std::string(gpu ? "0.35" : "0.2")+" CERTIFICATE_RADIUS="+(gpu ? "3.5" : "3")+" CERTIFICATE_BLOCK_LENGTH=3" :
-        " KAPPA=30 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_SKIN="+std::string(gpu ? "0.035" : "0.02")+" CERTIFICATE_RADIUS="+(gpu ? "0.35" : "0.3")+" CERTIFICATE_BLOCK_LENGTH=0.3";
+        " KAPPA=3 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_SKIN="+std::string(gpu ? "0.35" : "0.2")+" CERTIFICATE_RADIUS="+(gpu ? "3.5" : "2.5")+" CERTIFICATE_BLOCK_LENGTH=3" :
+        " KAPPA=30 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_SKIN="+std::string(gpu ? "0.035" : "0.02")+" CERTIFICATE_RADIUS="+(gpu ? "0.35" : "0.25")+" CERTIFICATE_BLOCK_LENGTH=0.3";
       System preset(" KSV",true,false,id++,false,"",gpu,unit);
       System explicitOptions(expansion,true,false,id++,false,"",gpu,unit);
       for(double& value:preset.x) { value*=0.1; }
