@@ -217,3 +217,24 @@ monitoring, epoch construction, event scheduling, distance rows and backward
 derivatives. Epoch, monitor and event times are parts of forward, and CUDA/API
 wait times can overlap nested timers; do not add them as independent costs.
 The counters add no CUDA synchronization.
+
+
+## Transforming a signed pair-distance observable
+
+Do not assume that a charge-weighted pair reduction under periodic
+minimum-image distances is nonnegative. A shifted logarithm such as
+log((sd+a)/b) is undefined when sd is at or below -a. This can produce
+non-finite bias inputs even while atomic coordinates are still finite.
+Choose a smooth transform defined across the observable's actual range,
+and validate its forces, rather than clipping negative values.
+
+For example, with sd expressed in Angstrom:
+
+    st: CUSTOM ARG=sd FUNC=asinh(x/0.10) PERIODIC=NO
+
+Its derivative is 1/sqrt(0.10^2+sd^2). The scale is a physical sampling
+choice, not an execution-tuning parameter. Changing the transform changes
+the biased coordinate; start an appropriate new bias rather than reading
+a state file built for a different transform. The rt-signed-asinh regression
+checks values, bias energy and analytical forces on both sides of zero,
+including negative values outside the domain of the shifted logarithm.
