@@ -790,7 +790,7 @@ void SoftVoronoiBase::finishSetup(const std::string& displayName) {
 
 void SoftVoronoiBase::prepare() {
   if(neighborList_ && neighborList_->getStride()>0) {
-    requestAtoms(neighborList_->getFullAtomList());
+    // finishSetup registers the immutable full list, including for trial evaluations.
     invalidateList_=firstTime_ || getExchangeStep() ||
                     getStep()%neighborList_->getStride()==0;
     // Keep firstTime_ until a list has actually been used by calculate().
