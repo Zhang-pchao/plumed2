@@ -241,3 +241,10 @@ the biased coordinate; start an appropriate new bias rather than reading
 a state file built for a different transform. The rt-signed-asinh regression
 checks values, bias energy and analytical forces on both sides of zero,
 including negative values outside the domain of the shifted logarithm.
+
+The Entmax CUDA backend prepares certified topology on the host. Independent
+assigned columns can use the number of threads configured for PLUMED during
+an epoch rebuild. Sorted neighborhoods and column ordering remain unchanged,
+including for complete-support fallback. The first invalid column is reported
+in input order. Thread settings apply to other PLUMED work as well; benchmark
+whole MD steps within the CPUs allocated to the process before increasing them.

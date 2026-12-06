@@ -1,0 +1,53 @@
+type=driver
+plumed_modules="gpu_voronoi gpu_cuda_hip"
+PLUMED_ALLOW_SKIP_ON_CI=yes
+plumed_needs_device=cuda
+export PLUMED_NUM_THREADS=4
+export PLUMED_STACK_TRACE=no
+arg="--plumed plumed.dat --ixyz valid.xyz --length-units A --box 20,20,20 --dump-forces forces4 --dump-forces-fmt %24.17e"
+
+epoch_frame() {
+  awk -v variant="$1" 'BEGIN {
+    for (f=0; f<(variant=="valid" ? 2 : 1); ++f) {
+      print 517; print "20 20 20"; print "O 0 0 0"; print "O 4 0 0";
+      for (a=0; a<515; ++a) {
+        x=1.8+0.01*(a%13)+0.08*f;
+        if ((variant=="worker" && a==1) || (variant=="span" && a==512)) x=0;
+        if (variant=="span" && a==511) x=4;
+        if ((variant=="worker" && a==7) || (variant=="index" && a==1)) x=1e14;
+        if (variant=="index" && a==7) x=0;
+        printf "H %.17g 0 0\n",x;
+      }
+    }
+  }'
+}
+
+plumed_regtest_before() {
+  for v in valid worker index span; do epoch_frame "$v" > "$v.xyz"; done
+}
+
+plumed_regtest_after() {
+  mv values values4
+  PLUMED_NUM_THREADS=1 $plumed driver --plumed plumed.dat --ixyz valid.xyz --length-units A --box 20,20,20 --dump-forces forces1 --dump-forces-fmt %24.17e > serial.out 2> serial.err || return 1
+  if cmp -s values4 values && cmp -s forces4 forces1 && test -s forces1 && awk '!/^#/ {n++} END {exit n!=2}' values; then
+    echo 'matched values and forces' > comparison
+  else
+    echo 'different or missing values or forces' > comparison
+  fi
+  for v in worker index span; do
+    case "$v" in
+      worker) message='invalid Entmax epoch separation or score step=0 center_atom=1 assigned_atom=4' ;;
+      index) message='Entmax spatial index exceeds supported coordinate range step=0' ;;
+      span) message='invalid Entmax epoch separation or score step=0 center_atom=2 assigned_atom=514' ;;
+    esac
+    for n in 1 4; do
+      rc=0
+      PLUMED_NUM_THREADS=$n $plumed driver --plumed plumed.dat --ixyz "$v.xyz" --length-units A --box 20,20,20 > "$v-$n.out" 2> "$v-$n.err" || rc=$?
+      if test "$rc" -gt 0 && test "$rc" -lt 128 && grep -Fq "$message" "$v-$n.out" "$v-$n.err"; then
+        echo "$v $n matched" >> comparison
+      else
+        echo "$v $n wrong diagnostic ($rc)" >> comparison
+      fi
+    done
+  done
+}
