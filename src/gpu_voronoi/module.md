@@ -216,7 +216,10 @@ CUDA Entmax logs include inclusive host wall-time counters for forward,
 monitoring, epoch construction, event scheduling, distance rows and backward
 derivatives. Epoch, monitor and event times are parts of forward, and CUDA/API
 wait times can overlap nested timers; do not add them as independent costs.
-The counters add no CUDA synchronization.
+The `finish_seconds` counter measures the host call that waits for a queued
+forward pass, copies occupancy and checks the device status. It can include
+work that was launched earlier. Shared actions can print statistics for the
+same backend. Count that backend once. The counters add no CUDA synchronization.
 
 
 ## Transforming a signed pair-distance observable
