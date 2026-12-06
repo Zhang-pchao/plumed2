@@ -1017,25 +1017,49 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
       }
       return c;
     };
+    // Fall back to keyed cells for sparse boxes. Bound dense storage by the
+    // number of centers, independent of the box dimensions or device.
+    const long long gridSize=counts[0]*counts[1]*counts[2];
+    const bool dense=local && data_.pbc && gridSize<=4LL*nc;
+    const auto index=[&](const Cell& cell) -> size_t {
+      return (cell[0]*counts[1]+cell[1])*counts[2]+cell[2];
+    };
+    std::vector<int> heads(dense ? gridSize : 0,-1),next(dense ? nc : 0);
     std::unordered_map<Cell,std::vector<int>,Hash> cells;
     if(local) {
-      cells.reserve(nc);
+      if(!dense) {
+        cells.reserve(nc);
+      }
       for(int c=0; c<nc; ++c) {
-        cells[locate(c)].push_back(c);
+        const Cell cell=locate(c);
+        if(dense) {
+          auto& head=heads[index(cell)];
+          next[c]=head;
+          head=c;
+        } else {
+          cells[cell].push_back(c);
+        }
       }
     }
-    // Assigned atoms in the same cell share the sorted broad-phase query.
-    // Cache only this epoch's topology, never current distances or weights.
+    // Share the sorted broad-phase query within each occupied cell. Distances
+    // and weights remain specific to each column and are never cached here.
+    std::vector<std::vector<int>> denseQueries(dense ? gridSize : 0);
+    std::vector<char> ready(dense ? gridSize : 0,0);
     std::unordered_map<Cell,std::vector<int>,Hash> neighborhoods;
-    neighborhoods.reserve(std::min(nc,na));
-    std::vector<int> offsets(na+1),centers,owners(na),byColumn(na,-1);
-    std::vector<double> margins(na),separations(na);
+    if(!dense) {
+      neighborhoods.reserve(std::min(nc,na));
+    }
+    std::vector<int> offsets(na+1),centers,owners(na),byColumn(na,-1),candidates;
+    std::vector<double> margins(na),separations(na),candidateDistances;
     for(int a=0; a<na; ++a) {
-      std::vector<int> candidates;
+      candidates.clear();
       if(local) {
         const auto home=locate(nc+a);
-        const auto cached=neighborhoods.find(home);
-        if(cached!=neighborhoods.end()) {
+        const size_t h=dense ? index(home) : 0;
+        const auto cached=dense ? neighborhoods.end() : neighborhoods.find(home);
+        if(dense && ready[h]) {
+          candidates=denseQueries[h];
+        } else if(cached!=neighborhoods.end()) {
           candidates=cached->second;
         } else {
           std::vector<Cell> visited;
@@ -1052,18 +1076,28 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
                   continue;
                 }
                 visited.push_back(cell);
-                const auto found=cells.find(cell);
-                if(found!=cells.end()) {
-                  candidates.insert(candidates.end(),found->second.begin(),found->second.end());
+                if(dense) {
+                  for(int c=heads[index(cell)]; c>=0; c=next[c]) {
+                    candidates.push_back(c);
+                  }
+                } else {
+                  const auto found=cells.find(cell);
+                  if(found!=cells.end()) {
+                    candidates.insert(candidates.end(),found->second.begin(),found->second.end());
+                  }
                 }
               }
             }
           }
           std::sort(candidates.begin(),candidates.end());
-          neighborhoods.emplace(home,candidates);
+          if(dense) {
+            denseQueries[h]=candidates;
+            ready[h]=1;
+          } else {
+            neighborhoods.emplace(home,candidates);
+          }
         }
       }
-      std::vector<double> candidateDistances;
       double first=INFINITY,second=INFINITY;
       int owner=0;
       const auto inspect=[&]() {
