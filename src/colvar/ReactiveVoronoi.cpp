@@ -2229,6 +2229,12 @@ approximation rather than an algebraically exact acceleration.  Every
 ASSIGNED atom must retain at least one CENTER or the calculation stops with an
 error.
 
+Periodic and nonperiodic two-list searches can use link cells when the
+candidate lists are large enough.  For nonperiodic systems the search uses
+the coordinates of the supplied atoms to define its bounding box.  The
+physical cutoff and the center/assigned ordering of the original
+nonperiodic pair scan are preserved.
+
 Omitting NLIST therefore has no hidden cutoff.  When NLIST is enabled,
 NL_CUTOFF is an absolute CENTER-ASSIGNED distance in the active PLUMED length
 units, not a bond cutoff or a water-specific constant.  If $d_{\min}$ is
