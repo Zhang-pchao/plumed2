@@ -30,11 +30,13 @@
 #include "colvar/ReactiveVoronoiBackend.h"
 #include "colvar/ReactiveVoronoiCertificateEvents.h"
 #include "core/GpuDevice.h"
+#include "tools/OpenMP.h"
 #include "tools/Pbc.h"
 #include "tools/Tools.h"
 #include "gpu_cuda_hip/cudaHelpers.cuh"
 #include <algorithm>
 #include <climits>
+#include <exception>
 #include <cfloat>
 #include <cmath>
 #include <stdexcept>
@@ -1030,91 +1032,139 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
     neighborhoods.reserve(std::min(nc,na));
     std::vector<int> offsets(na+1),centers,owners(na),byColumn(na,-1);
     std::vector<double> margins(na),separations(na);
-    for(int a=0; a<na; ++a) {
+    // Batches bound concurrent column storage even when the radius certificate
+    // falls back to all centers. Only independent per-column geometry runs in parallel.
+    struct Column {
       std::vector<int> candidates;
-      if(local) {
-        const auto home=locate(nc+a);
-        const auto cached=neighborhoods.find(home);
-        if(cached!=neighborhoods.end()) {
-          candidates=cached->second;
-        } else {
-          std::vector<Cell> visited;
-          for(int i=-1; i<=1; ++i) {
-            for(int j=-1; j<=1; ++j) {
-              for(int k=-1; k<=1; ++k) {
-                Cell cell{{home[0]+i,home[1]+j,home[2]+k}};
-                if(data_.pbc) {
-                  for(int axis=0; axis<3; ++axis) {
-                    cell[axis]=(cell[axis]+counts[axis])%counts[axis];
+      std::exception_ptr error;
+      int owner=0;
+      double first=0, second=0;
+      bool local=false;
+    };
+    const unsigned nt=OpenMP::getNumThreads();
+    const int batchSize=std::min(na,std::max(1,std::min(512,4194304/std::max(1,nc))));
+    std::vector<Column> rows(batchSize);
+    for(int lo=0; lo<na;) {
+      const int count=std::min(batchSize,na-lo);
+      for(int k=0; k<count; ++k) {
+        auto& row=rows[k];
+        row.error=nullptr;
+        auto& candidates=row.candidates;
+        candidates.clear();
+        const int a=lo+k;
+        try {
+            if(local) {
+              const auto home=locate(nc+a);
+              const auto cached=neighborhoods.find(home);
+              if(cached!=neighborhoods.end()) {
+                candidates=cached->second;
+              } else {
+                std::vector<Cell> visited;
+                for(int i=-1; i<=1; ++i) {
+                  for(int j=-1; j<=1; ++j) {
+                    for(int k=-1; k<=1; ++k) {
+                      Cell cell{{home[0]+i,home[1]+j,home[2]+k}};
+                      if(data_.pbc) {
+                        for(int axis=0; axis<3; ++axis) {
+                          cell[axis]=(cell[axis]+counts[axis])%counts[axis];
+                        }
+                      }
+                      if(std::find(visited.begin(),visited.end(),cell)!=visited.end()) {
+                        continue;
+                      }
+                      visited.push_back(cell);
+                      const auto found=cells.find(cell);
+                      if(found!=cells.end()) {
+                        candidates.insert(candidates.end(),found->second.begin(),found->second.end());
+                      }
+                    }
                   }
                 }
-                if(std::find(visited.begin(),visited.end(),cell)!=visited.end()) {
-                  continue;
-                }
-                visited.push_back(cell);
-                const auto found=cells.find(cell);
-                if(found!=cells.end()) {
-                  candidates.insert(candidates.end(),found->second.begin(),found->second.end());
-                }
+                std::sort(candidates.begin(),candidates.end());
+                neighborhoods.emplace(home,candidates);
               }
             }
-          }
-          std::sort(candidates.begin(),candidates.end());
-          neighborhoods.emplace(home,candidates);
+        } catch(...) {
+          row.error=std::current_exception();
         }
       }
-      std::vector<double> candidateDistances;
-      double first=INFINITY,second=INFINITY;
-      int owner=0;
-      const auto inspect=[&]() {
-        first=second=INFINITY;
-        candidateDistances.clear();
-        candidateDistances.reserve(candidates.size());
-        for(const int c:candidates) {
-          const double r=hostDistance(x,c,x,nc+a);
-          candidateDistances.push_back(r);
-          if(!std::isfinite(r) || r<=DBL_EPSILON || !std::isfinite(data_.kappa*r)) {
-            throw colvar::ReactiveVoronoiBackend::InvalidPair(c,a,"invalid Entmax epoch separation or score");
-          }
-          if(r<first) {
-            second=first;
-            first=r;
-            owner=c;
+      OpenMP::parallelFor(count,nt,[&](std::size_t k) {
+        auto& row=rows[k];
+        if(row.error) {
+          return;
+        }
+        const int a=lo+static_cast<int>(k);
+        try {
+          auto& candidates=row.candidates;
+          std::vector<double> candidateDistances;
+          double first=INFINITY,second=INFINITY;
+          int owner=0;
+          const auto inspect=[&]() {
+            first=second=INFINITY;
+            candidateDistances.clear();
+            candidateDistances.reserve(candidates.size());
+            for(const int c:candidates) {
+              const double r=hostDistance(x,c,x,nc+a);
+              candidateDistances.push_back(r);
+              if(!std::isfinite(r) || r<=DBL_EPSILON || !std::isfinite(data_.kappa*r)) {
+                throw colvar::ReactiveVoronoiBackend::InvalidPair(c,a,"invalid Entmax epoch separation or score");
+              }
+              if(r<first) {
+                second=first;
+                first=r;
+                owner=c;
+              } else {
+                second=std::min(second,r);
+              }
+            }
+          };
+          inspect();
+          // Omitted centers are at least radius away at the epoch. Relative motion
+          // can reduce an omitted-vs-nearest distance gap by at most 4*skin.
+          if(local && first+2/data_.kappa+4*skin+guard<radius) {
+            second=std::min(second,radius);
+            // The same coverage bound proves that centers outside the sphere
+            // cannot enter support anywhere in this epoch. Keep center order.
+            size_t kept=0;
+            for(size_t p=0; p<candidates.size(); ++p) {
+              if(candidateDistances[p]<radius) {
+                candidates[kept++]=candidates[p];
+              }
+            }
+            candidates.resize(kept);
+            row.local=true;
           } else {
-            second=std::min(second,r);
+            candidates.resize(nc);
+            std::iota(candidates.begin(),candidates.end(),0);
+            inspect();
+            row.local=false;
           }
+          row.owner=owner;
+          row.first=first;
+          row.second=second;
+        } catch(...) {
+          row.error=std::current_exception();
         }
-      };
-      inspect();
-      // Omitted centers are at least radius away at the epoch. Relative motion
-      // can reduce an omitted-vs-nearest distance gap by at most 4*skin.
-      if(local && first+2/data_.kappa+4*skin+guard<radius) {
-        second=std::min(second,radius);
-        // The same coverage bound proves that centers outside the sphere
-        // cannot enter support anywhere in this epoch. Keep center order.
-        size_t kept=0;
-        for(size_t p=0; p<candidates.size(); ++p) {
-          if(candidateDistances[p]<radius) {
-            candidates[kept++]=candidates[p];
-          }
+      });
+      // Preserve published column order, tie breaking, and the first failing pair.
+      for(int k=0; k<count; ++k) {
+        const int a=lo+k;
+        const auto& row=rows[k];
+        if(row.error) {
+          std::rethrow_exception(row.error);
         }
-        candidates.resize(kept);
-        ++localColumns_;
-      } else {
-        candidates.resize(nc);
-        std::iota(candidates.begin(),candidates.end(),0);
-        inspect();
-        ++fullColumns_;
+        row.local ? ++localColumns_ : ++fullColumns_;
+        if(centers.size()+row.candidates.size()>static_cast<size_t>(INT_MAX)) {
+          throw std::runtime_error("Entmax candidate topology exceeds signed-int capacity");
+        }
+        const int start=centers.size();
+        owners[a]=start+std::distance(row.candidates.begin(),std::lower_bound(row.candidates.begin(),row.candidates.end(),row.owner));
+        centers.insert(centers.end(),row.candidates.begin(),row.candidates.end());
+        offsets[a+1]=centers.size();
+        margins[a]=skin>0 ? row.second-row.first-2/data_.kappa : -INFINITY;
+        separations[a]=row.first;
       }
-      if(centers.size()+candidates.size()>static_cast<size_t>(INT_MAX)) {
-        throw std::runtime_error("Entmax candidate topology exceeds signed-int capacity");
-      }
-      const int start=centers.size();
-      owners[a]=start+std::distance(candidates.begin(),std::lower_bound(candidates.begin(),candidates.end(),owner));
-      centers.insert(centers.end(),candidates.begin(),candidates.end());
-      offsets[a+1]=centers.size();
-      margins[a]=skin>0 ? second-first-2/data_.kappa : -INFINITY;
-      separations[a]=first;
+      lo+=count;
     }
     std::vector<int> centerOffsets(nc+1),entries(centers.size());
     for(const int c:centers) {
