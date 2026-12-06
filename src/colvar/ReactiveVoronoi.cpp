@@ -190,6 +190,8 @@ protected:
   };
 
   struct CudaNeighbors {
+    // Nonperiodic two-list searches retain the original pair scan order.
+    std::vector<std::pair<unsigned,unsigned>> orderedPairs;
     // The offsets index centers grouped by assigned atom.
     std::vector<int> offsets;
     std::vector<int> centers;
@@ -246,6 +248,7 @@ protected:
     }
   }
   void packCudaNeighbors(CudaNeighbors&);
+  std::pair<unsigned,unsigned> candidatePair(unsigned index) const;
 
   bool pbc_;
   bool serial_;
@@ -682,8 +685,7 @@ SoftVoronoiBase::SoftVoronoiBase(const ActionOptions& ao):
                                    std::max(1U,OpenMP::getNumThreads());
     const unsigned long long fullPairCount=
       static_cast<unsigned long long>(centers_.size())*assigned_.size();
-    const bool requestCellList=pbc_ &&
-                               fullPairCount>=32768ULL*neighborThreads;
+    const bool requestCellList=fullPairCount>=32768ULL*neighborThreads;
     neighborList_=makeCandidateNeighborList<NeighborList>(
                     centers_,assigned_,serial_,pbc_,getPbc(),comm,
                     candidateCutoff,neighborStride,requestCellList,
@@ -1058,6 +1060,14 @@ std::shared_ptr<ReactiveVoronoiBackend> SoftVoronoiBase::cudaContext() {
   return context;
 }
 
+std::pair<unsigned,unsigned> SoftVoronoiBase::candidatePair(const unsigned index) const {
+  if(!pbc_ && useCellList_) {
+    const auto& neighbors=shared_ ? shared_->cudaNeighbors : independentCudaNeighbors_;
+    return neighbors.orderedPairs[index];
+  }
+  return neighborList_->getClosePair(index);
+}
+
 void SoftVoronoiBase::packCudaNeighbors(CudaNeighbors& neighbors) {
   const auto count=neighborList_->size();
   if(count>static_cast<unsigned>(std::numeric_limits<int>::max())) {
@@ -1065,7 +1075,7 @@ void SoftVoronoiBase::packCudaNeighbors(CudaNeighbors& neighbors) {
   }
   neighbors.offsets.assign(assigned_.size()+1,0);
   for(unsigned p=0; p<count; ++p) {
-    const auto pair=neighborList_->getClosePair(p);
+    const auto pair=candidatePair(p);
     if(pair.first>=centers_.size() || pair.second<centers_.size() ||
         pair.second-centers_.size()>=assigned_.size()) {
       error("internal CUDA NLIST pair mapping is invalid");
@@ -1076,7 +1086,7 @@ void SoftVoronoiBase::packCudaNeighbors(CudaNeighbors& neighbors) {
   auto cursor=neighbors.offsets;
   neighbors.centers.resize(count);
   for(unsigned p=0; p<count; ++p) {
-    const auto pair=neighborList_->getClosePair(p);
+    const auto pair=candidatePair(p);
     neighbors.centers[cursor[pair.second-centers_.size()]++]=pair.first;
   }
 }
@@ -1487,6 +1497,15 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeAssignment(const bool wait) 
       (invalidateList_ || isGeometryTrial() || neighborListNeedsUpdate())) {
     // The action that first created the list may be inactive on this step.
     neighborList_->update(getPositions(),getPbc());
+    if(!pbc_ && useCellList_) {
+      auto& pairs=neighbors.orderedPairs;
+      pairs.resize(neighborList_->size());
+      for(unsigned i=0; i<pairs.size(); ++i) {
+        pairs[i]=neighborList_->getClosePair(i);
+      }
+      // TwoList enumerates centers first, then assigned atoms within each center.
+      std::sort(pairs.begin(),pairs.end());
+    }
     saveNeighborListReference();
     ++neighbors.version;
     neighbors.offsets.clear();
@@ -1570,7 +1589,7 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeAssignment(const bool wait) 
   const auto evaluatePair=[&](const unsigned pairIndex,
   const unsigned thread, PairData& pair) {
     const std::pair<unsigned,unsigned> pairIndexes=
-      neighborList_->getClosePair(pairIndex);
+      candidatePair(pairIndex);
     bool mappingValid=false;
     bool positionsAvailable=false;
     bool displacementAvailable=false;
