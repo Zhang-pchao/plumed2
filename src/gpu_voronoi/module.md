@@ -60,6 +60,12 @@ backend can be faster. Choose the backend with matched numerical checks and timi
 
 ## Experimental KSV Entmax15 backend
 
+With a separately installed backend, load `gpu_voronoi` before the first
+GPU-backed action, as in the example above. This also applies to the KSV
+preset. To run unchanged inputs from a built-in installation, the upstream
+`PLUMED_AUTOLOAD=1` setting loads installed extensions at startup. CPU-only
+inputs do not require the GPU module.
+
 The same actions also accept `ASSIGNMENT=ENTMAX15 SCORE=LINEAR BACKEND=CUDA`.
 This is an explicit experimental choice: neither the default assignment nor the
 default backend changes. `CERTIFIED CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS=3`

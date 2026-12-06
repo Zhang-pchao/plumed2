@@ -35,6 +35,9 @@ struct System {
     if(!units.empty()) {
       read("UNITS LENGTH="+units);
     }
+    if(gpu) {
+      read("LOAD MODULE=gpu_voronoi");
+    }
     read("a: VORONOI_COORDINATION"+common+options+mode+" POWER=2");
     read("b: VORONOI_DISTANCE"+common+options+mode+" GROUP1=1,2,3,4"+(options.find("KSV")!=std::string::npos ? "" : " REDUCTION="+std::string(shared && options.find("ENTMAX15")!=std::string::npos ? "SPARSE_PAIR" : "PAIR")));
     read("c: VORONOI_DISTANCE"+common+options+mode+" GROUP1=1,2,3,4 REDUCTION="+(fourier ? "FOURIER FOURIER_EPS="+(fourierExtra.empty() ? std::string("0.01") : fourierExtra) : "DIPOLE DIPOLE_EPS=0.001"));
