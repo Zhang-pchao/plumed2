@@ -464,6 +464,7 @@ protected:
   // the parameters of the last forward pass, used also by backward
   Data data_;
   bool useNeighbors_=false;
+  double finishSeconds_=0.0;
   double distanceSeconds_=0.0;
   double backwardSeconds_=0.0;
 
@@ -617,6 +618,7 @@ public:
   }
 
   void finishForward(double* occupancy) override {
+    HostWallTimer timer(finishSeconds_);
     CUDAHELPERS::deviceGuard guard(device_);
     cudaCheck(cudaStreamSynchronize(stream_),"cudaStreamSynchronize");
     std::copy(hostOccupancy_.begin(),hostOccupancy_.end(),occupancy);
@@ -1239,7 +1241,7 @@ public:
        <<"; host epoch topology; displacement monitor="<<(useDeviceMonitor_ ? "CUDA" : "CPU")
        <<"; forward_calls="<<forwardCalls_<<" forward_seconds="<<forwardSeconds_
        <<" epoch_seconds="<<epochSeconds_<<" monitor_seconds="<<monitorSeconds_
-       <<" event_seconds="<<eventSeconds_<<" distance_seconds="<<distanceSeconds_
+       <<" finish_seconds="<<finishSeconds_<<" event_seconds="<<eventSeconds_<<" distance_seconds="<<distanceSeconds_
        <<" backward_seconds="<<backwardSeconds_;
     return out.str();
   }
