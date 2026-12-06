@@ -37,7 +37,7 @@ namespace isdb {
 
 /// Interface of an accelerated (e.g. GPU) implementation of the Debye sum of SAXS/SANS.
 ///
-/// The backends live in plugins (see plugins/openaccPTM) and are selected
+/// The backends live in other modules (see src/gpu_openacc) and are selected
 /// with the USEGPU keyword of SAXS/SANS. All the rest of the calculation
 /// (form factors, self term, resolution function, metainference) stays in SAXS.
 ///
@@ -83,9 +83,9 @@ class SAXSDebyeBackendRegister :
   public RegisterBase<SAXSDebyeBackendPointers> {
 public:
   /// Names of the available backends
-  std::vector<std::string> getBackendNames() const;
+  std::vector<std::string> getBackendNames(const std::vector<void*>& images) const;
   /// Creates a backend. If name is empty and only one backend is available, that one is used.
-  std::unique_ptr<SAXSDebyeBackend> create(const std::string& name, Action& action) const;
+  std::unique_ptr<SAXSDebyeBackend> create(const std::vector<void*>& images, const std::string& name, Action& action) const;
 };
 
 /// The register of the backends of SAXS/SANS
@@ -103,7 +103,8 @@ class SAXSDebyeBackendRegistration {
   }
 public:
   explicit SAXSDebyeBackendRegistration(const std::string& name):
-    id(saxsDebyeBackendRegister().add(name,SAXSDebyeBackendPointers{create})) {}
+    // this object is in the library that registers the backend (see ActionRegistration)
+    id(saxsDebyeBackendRegister().add(name,SAXSDebyeBackendPointers{create},this)) {}
   ~SAXSDebyeBackendRegistration() {
     saxsDebyeBackendRegister().remove(id);
   }

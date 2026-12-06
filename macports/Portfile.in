@@ -85,10 +85,9 @@ configure.cxxflags-replace -Os -O3
 # Library names are specified here to make sure that
 # only requested packages are linked.
 configure.ldflags-append \
-                    -lz -lgsl -lfftw3
+                    -lz -lfftw3
 depends_lib-append  port:fftw-3 \
                     port:gawk \
-                    port:gsl \
                     port:zlib
 
 # C++ library
@@ -98,11 +97,10 @@ if {[string match *clang* ${configure.compiler}]} {
     configure.ldflags-append -stdlib=${configure.cxx_stdlib}
 }
 
-# This variant enables optional modules in PLUMED.
-# Notice that one of the optional modules (drr) requires boost_serialization
+# Let configure consider future default-off modules and supply Boost for DRR.
 variant allmodules description {Enable all optional modules} {
     configure.args-append --enable-modules=all
-    configure.args-append --enable-boost-serialization
+    configure.args-append --enable-boost_serialization
     configure.ldflags-append -lboost_serialization-mt
     depends_lib-append port:boost
 }

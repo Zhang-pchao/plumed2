@@ -143,6 +143,9 @@ BEGIN{
   core_modules["core"]=1
   core_modules["tools"]=1
   core_modules["reference"]=1
+# gpu_openacc has the GPU versions of the actions of other modules,
+# defined in the namespaces of those modules (as when it was a plugin)
+  core_modules["gpu_openacc"]=1
 
 # declare these as empty arrays
   used_modules[0]=1
@@ -185,9 +188,6 @@ BEGINFILE{
   if(match(FILENAME,".*\\.ac")) filetype="autoconf"
   if(match(FILENAME,".*\\.pyx")) filetype="cython"
 
-  isplugin=0
-  if(match(FILENAME,"/plugins/")) isplugin=1
-
 # guess module name from directory
 # only works when path is specified
   filename=FILENAME
@@ -198,7 +198,7 @@ BEGINFILE{
   filepath=filename
   module=""
   nf=split(filename,ff,"/");
-  if(nf>1 && !isplugin){
+  if(nf>1){
     module=ff[nf-1];
     module_namespace=module;
     gsub(/-/,"_",module_namespace);
@@ -459,7 +459,7 @@ BEGINFILE{
 # DOC: This makes sure that we do not include system files that by chance are named as PLUMED modules.
 # DOC: Indeed, when including `"file"` if the file is not found in the current path it is searched in
 # DOC: system directories.
-        if(!isplugin && (!isarray(used_modules[module]) || (h in used_modules[module])==0))
+        if(!isarray(used_modules[module]) || (h in used_modules[module])==0)
             error("include_non_used_module","including file in form " h "/file where " h " is not a used module");
       }
     }
@@ -590,7 +590,7 @@ BEGINFILE{
 # DOC: such as `std::string` in header files.
     if(filetype=="header" && match($0,"using *namespace") && !in_plumed_doc && !in_doxygen) error("using_namespace_in_header","using namespace statement in header file")
 
-    if(module_type[module]=="default-off") {
+    if(module_type[module]!="always") {
 # check that "using namespace" statements are not used in source files
 # DOC: :using_namespace_std_in_source:
 # DOC: `using namespace std` in source file.
@@ -610,7 +610,7 @@ BEGINFILE{
   }
 
 # analyze HAS macros (bouth source and autoconf)
-  if(match($0,"__PLUMED_HAS_[A-Z_]*")){
+  if(match($0,"__PLUMED_HAS_[A-Z][A-Z0-9_]*")){
     string=substr( $0, RSTART, RLENGTH )
     sub("__PLUMED_HAS_","",string);
     if(filetype=="autoconf"){
@@ -666,6 +666,8 @@ ENDFILE{
 # DOC: - "outer modules" `wrapper` and `main`, that are not included in the kernel library.
 # DOC: - "core modules" that are part of the core of PLUMED. Since the classes implemented here are
 # DOC:   widely used within PLUMED, they are directly defined in the PLMD namespace.
+# DOC: - `gpu_openacc`, whose GPU versions of the actions of other modules are defined in the
+# DOC:   namespaces of those modules.
     if(module && !(module in core_modules) && !found_namespace_module) error("missing_namespace_module","missing " module_namespace " namespace")
   }
 

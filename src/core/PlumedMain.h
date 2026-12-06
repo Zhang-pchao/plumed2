@@ -153,6 +153,7 @@ private:
 /// Forward declaration.
   ForwardDecl<DLLoader> dlloader_fwd;
   DLLoader& dlloader=*dlloader_fwd;
+  const bool autoloadActions=ModuleLoader::onDemand();
 
   std::unique_ptr<WithCmd> cltool;
 
@@ -240,6 +241,10 @@ private:
 /// The total work.
 /// This computed by accumulating the change in external potentials.
   double work=0.0;
+/// The time-dependent biases whose work is not computed: they are listed in a warning
+/// the first time the MD code asks for the work (getWork)
+  std::vector<std::string> workNotComputed;
+  bool workNotComputedWarned=false;
 
 /// Forward declaration.
   ForwardDecl<ExchangePatterns> exchangePatterns_fwd;
@@ -538,6 +543,10 @@ public:
   double getBias()const;
 /// get the value of the work
   double getWork()const;
+/// Called by a time-dependent bias that does not compute its work (e.g. METAD without CALC_WORK):
+/// if the MD code asks for the work, a warning says that it is not complete.
+/// The hint is added to the warning (e.g. "use CALC_WORK").
+  void workNotComputedBy(const Action& action,const std::string& hint="");
 /// Opens a file.
 /// Similar to plain fopen, but, if it finds an error in opening the file, it also tries with
 /// path+suffix.  This trick is useful for multiple replica simulations.
@@ -645,6 +654,11 @@ public:
   bool hasBeenInitialized() const ;
 /// Check if an action with the given name has been registered by default or LOADed
   bool checkAction(const std::string& action) const;
+/// Look up an action requested by input or a shortcut, loading its extension when enabled.
+  bool resolveAction(const std::string& action);
+  bool isOnDemandLoadingEnabled() const {
+    return autoloadActions;
+  }
 /// Handles of libraries visible to this PLUMED instance, for plugin registers.
   const std::vector<void*>& getLoadedLibraryHandles() const;
 };

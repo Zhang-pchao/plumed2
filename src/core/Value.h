@@ -134,8 +134,6 @@ public:
   void add(double);
 /// Add something to the ith element of the data array
   void add(const std::size_t& n, const double& v );
-/// Get the location of this element of in the store
-  std::size_t getIndexInStore( const std::size_t& ival ) const ;
 /// Get the value of the function
   double get( const std::size_t ival=0, const bool trueind=true ) const;
 /// A variant of get() for checking that at least one of the values on the row is !=0
@@ -178,6 +176,8 @@ public:
   double getDerivative(const unsigned n) const;
 /// Clear the input force on the variable
   void clearInputForce();
+/// Zero all the input forces (large arrays, e.g. the positions of all the atoms, with threads)
+  void zeroAllInputForces();
 /// Special method for clearing forces on variables used by DataPassingObject
   void clearInputForce( const std::vector<AtomNumber>& index );
 /// Set hasForce equal to true
@@ -221,8 +221,6 @@ public:
   std::size_t getNumberOfValues() const ;
 /// Get the number of values that are actually stored here once sparse matrices are taken into account
   std::size_t getNumberOfStoredValues() const ;
-/// Get the number of threads to use when assigning this value
-  unsigned getGoodNumThreads( const unsigned& j, const unsigned& k ) const ;
 /// These are used for passing around the data in this value when we are doing replica exchange
   void writeBinary(std::ostream&o) const ;
   void readBinary(std::istream&i);
@@ -242,8 +240,6 @@ public:
   void print( OFile& ofile ) const ;
 /// Print out all the forces in this Value
   void printForce( OFile& ofile ) const ;
-/// Are we to ignore the stored value
-  bool ignoreStoredValue(const std::string& n) const ;
 /// Set a matrix element to be non zero
   void setMatrixBookeepingElement( const unsigned& i, const unsigned& n );
 /// The value that holds the original of the matrix bookkeeping of this value (see bookeeping_root)
@@ -379,7 +375,7 @@ void Value::clearInputForce() {
     return;
   }
   hasForce=false;
-  std::fill(inputForce.begin(),inputForce.end(),0);
+  zeroAllInputForces();
 }
 
 inline

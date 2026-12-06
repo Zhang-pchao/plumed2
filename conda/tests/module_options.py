@@ -46,7 +46,9 @@ class ModuleOptions(unittest.TestCase):
         self.addCleanup(self.scratch.cleanup)
 
     def policy(self, text=""):
-        (self.root / "plugin.yml").write_text(text or "conda: {}\n")
+        (self.root / "module.yml").write_text(
+            "type: default-off\nuse: []\n" + (text or "conda: {}\n")
+        )
         return read_policy(self.root)
 
     def test_defaults_and_missing_file(self):
@@ -114,13 +116,13 @@ class ModuleOptions(unittest.TestCase):
         original = Path.read_text
 
         def read(path, *args, **kwargs):
-            if path.name in ("module.yml", "plugin.yml"):
+            if path.name == "module.yml":
                 counts[path] = counts.get(path, 0) + 1
             return original(path, *args, **kwargs)
 
         with unittest.mock.patch.object(Path, "read_text", read):
             catalog = generate_catalog(write=False)
-        self.assertEqual(len(counts), len(catalog["modules"]) + len(catalog["plugins"]))
+        self.assertEqual(len(counts), len(catalog["modules"]))
         self.assertTrue(all(count == 1 for count in counts.values()))
 
     def test_complete_unavailable_action_catalogue(self):
@@ -139,7 +141,7 @@ class ModuleOptions(unittest.TestCase):
             ("cuda-devices", "gpu_cuda_hip"),
             ("PYCVINTERFACE", "pycv"),
             ("PYFUNCTION", "pycv"),
-            ("DISTANCE_VECTORACC", "plugins/openaccPTM"),
+            ("DISTANCE_VECTORACC", "gpu_openacc"),
         ):
             self.assertIn('"' + action + '", "' + module + '"', text)
 
@@ -242,7 +244,7 @@ class ModuleOptions(unittest.TestCase):
 
     def test_backend_restrictions(self):
         policy = self.policy("conda:\n  make_args:\n  - SOME_OPTION=ON\n")
-        validate_backend(policy, "openacc_ptm", self.root)
+        validate_backend(policy, "kernel", self.root)
         with self.assertRaises(ValueError):
             validate_backend(policy, "native", self.root)
 
@@ -269,7 +271,6 @@ class ModuleOptions(unittest.TestCase):
         script.chmod(0o755)
         catalog = {
             "modules": {"tools": {"type": "always", "source_use": [], "conda": policy}},
-            "plugins": {},
         }
         self.assertEqual(
             run_build(
@@ -287,34 +288,13 @@ class ModuleOptions(unittest.TestCase):
         )
         self.assertEqual(
             json.loads(record.read_text()),
-            [["--example=" + str(self.root / "with space")], "-O2 -DTEST=1"],
-        )
-
-    def test_real_make_backend_preserves_existing_flags(self):
-        policy = self.policy(
-            "conda:\n  cxxflags:\n  - -DTEST=1\n  ldflags:\n  - -Wl,--as-needed\n  make_args:\n  - EXTRA=selected\n"
-        )
-        catalog = {"modules": {}, "plugins": {"openacc_ptm": {"conda": policy}}}
-        (self.root / "Makefile").write_text(
-            'include Makefile.conf\nall:\n\t@echo "$(CXXFLAGS)|$(NVLDSHARED)|$(EXTRA)" > recorded\n'
-        )
-        (self.root / "Makefile.conf").write_text("CXXFLAGS=-O2\nNVLDSHARED=linker\n")
-        previous = Path.cwd()
-        try:
-            os.chdir(self.root)
-            # Set target explicitly so this backend unit test runs on macOS too.
-            env = dict(os.environ, target_platform="linux-64")
-            self.assertEqual(
-                run_build(
-                    catalog, "openacc_ptm", ["make", "NVLDSHARED=custom-linker"], env
-                ),
-                0,
-            )
-        finally:
-            os.chdir(previous)
-        self.assertEqual(
-            (self.root / "recorded").read_text().strip(),
-            "-O2 -DTEST=1|custom-linker -Wl,--as-needed|selected",
+            [
+                [
+                    "--example=" + str(self.root / "with space"),
+                    "--enable-modules=none:tools",
+                ],
+                "-O2 -DTEST=1",
+            ],
         )
 
     def test_required_optional_disabled_probes(self):
@@ -338,6 +318,15 @@ class ModuleOptions(unittest.TestCase):
         self.assertEqual(called, [])
         self.assertEqual(flags, ["-U__PLUMED_HAS_FFTW"])
         self.assertFalse(features["FFTW"])
+
+    def test_feature_link_flags_keep_archive_dependency_order(self):
+        probe = object.__new__(FeatureProbes)
+        provider = ["-lhdf5_hl", "-lhdf5"]
+        archive = ["-litensor", "-lopenblas"]
+        flags = {"LIBHDF5": provider, "LIBITENSOR": archive + provider}
+        probe.probe = lambda feature: (True, [], flags[feature])
+        _, libraries, _ = probe.module_flags([], required=flags)
+        self.assertEqual(libraries, provider + archive + provider)
 
     def test_feature_policy_conflict(self):
         with self.assertRaises(ValueError):
@@ -370,7 +359,7 @@ class ModuleOptions(unittest.TestCase):
         tests = regression_selection(catalog)["tests"]
         self.assertEqual(len(tests), 6)
         fourier = next(case for case in tests if case["module"] == "fourier")
-        self.assertIn("plumed-ext-symfunc", fourier["packages"])
+        self.assertNotIn("plumed-ext-symfunc", fourier["packages"])
         self.assertTrue(all(not case["force_requirements"] for case in tests))
         self.assertTrue(
             all(
@@ -378,12 +367,128 @@ class ModuleOptions(unittest.TestCase):
                 for item in catalog["modules"].values()
             )
         )
-        for path in [
-            *source.glob("src/*/module.yml"),
-            *source.glob("plugins/*/plugin.yml"),
-        ]:
+        for path in source.glob("src/*/module.yml"):
             if "conda:" in path.read_text():
                 self.assertIn("conda/module-options.md", path.read_text(), path)
+
+    def test_extension_configure_dependency_toolchain(self):
+        tree = self.root / "source"
+        files = (
+            "configure",
+            "extensions/conda_policy.py",
+            "extensions/configure.py",
+            "extensions/inventory.py",
+            "extensions/metadata.py",
+            "extensions/python_embed.py",
+            "extensions/toolchains.py",
+            "src/maketools/cuda-flags",
+            "src/maketools/module_header.py",
+            "src/maketools/resolve-modules.awk",
+        )
+        for name in files:
+            target = tree / name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source / name, target)
+        for name, metadata in (
+            ("requested", "use: [device, builtin]\n"),
+            ("device", "use: []\ntoolchain: cuda\n"),
+            ("builtin", "use: [openacc]\n"),
+            ("openacc", "use: []\ntoolchain: openacc\nplacement: extension\n"),
+        ):
+            target = tree / "src" / name / "module.yml"
+            target.parent.mkdir()
+            target.write_text("type: default-off\n" + metadata)
+        base = self.root / "base"
+        program = base / "bin/plumed"
+        program.parent.mkdir(parents=True)
+        (base / "lib").mkdir()
+        (base / "lib/libplumedKernel.so").touch()
+        headers = base / "include/plumed/wrapper"
+        headers.mkdir(parents=True)
+        (headers / "Plumed.h").touch()
+        program.write_text(
+            '#!/bin/sh\n[ "$1" != --no-mpi ] || shift\ncase "$1" in\n'
+            "config) echo SOEXT=so ;;\n"
+            "info) printf '%s\\n' /unused/lib/plumed /unused/include ;;\n"
+            "--list-modules) echo builtin ;;\n"
+            "--module-build-id) echo fixture-id ;;\nesac\n"
+        )
+        program.chmod(0o755)
+        env = dict(os.environ, PLUMED_CONDA_BUILD="0")
+        env.pop("ACCTARGET", None)
+        python_path = str(Path(sys.executable).parent)
+        env["PATH"] = os.pathsep.join((python_path, env["PATH"]))
+        command = [
+            "bash",
+            "configure",
+            f"--with-extension-base={base}",
+            "--enable-extension-modules=requested",
+            f"HIPCC={program}",
+            f"NVCC={base / 'missing-nvcc'}",
+        ]
+        result = subprocess.run(
+            [*command, "--enable-hip"],
+            cwd=tree,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        config = tree / "Makefile.conf"
+        original = config.read_text()
+        self.assertIn("EXTENSION_CUDA_BACKEND=hipcc\n", original)
+        self.assertIn("EXTENSION_MODULES=requested\n", original)
+        self.assertNotIn("EXTENSION_NVCXX=", original)
+        self.assertIn("EXTENSION_CUDART=shared\n", original)
+        self.assertIn(f"EXTENSION_PREFIX={base}\n", original)
+        self.assertIn(f"EXTENSION_BASE_LIBDIR={base / 'lib'}\n", original)
+        self.assertIn(f"EXTENSION_BASE_HEADERS={base / 'include/plumed'}\n", original)
+        result = subprocess.run(
+            command, cwd=tree, env=env, text=True, capture_output=True, timeout=30
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing-nvcc not found", result.stderr)
+        self.assertEqual(config.read_text(), original)
+        prefix = self.root / "install"
+        result = subprocess.run(
+            [
+                *command,
+                "--enable-extension-modules=requested:openacc",
+                "--with-cudart=static",
+                f"--prefix={prefix}",
+                "--enable-hip",
+                f"NVCXX={program}",
+                "NVCCFLAGS=-O2 -g",
+            ],
+            cwd=tree,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        updated = config.read_text()
+        for field in (
+            f"EXTENSION_PREFIX={prefix}",
+            "EXTENSION_MODULES=requested openacc",
+            "EXTENSION_CUDART=static",
+            "EXTENSION_ACCTARGET=gpu",
+            "EXTENSION_NVCCFLAGS=-O2 -g",
+        ):
+            self.assertIn(field + "\n", updated)
+        for option in ("--enable-hip=maybe", "--with-cudart=maybe", "CXX=clang++"):
+            result = subprocess.run(
+                [*command, option],
+                cwd=tree,
+                env=env,
+                text=True,
+                capture_output=True,
+                timeout=30,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(option.partition("=")[0], result.stderr)
+            self.assertEqual(config.read_text(), updated)
 
     @unittest.skipUnless(options.base, "installed kernel supplied by conda integration")
     def test_real_native_extension_policy(self):
@@ -394,12 +499,8 @@ class ModuleOptions(unittest.TestCase):
             shutil.copy2(file, tree / "extensions" / file.name)
         shutil.copy2(source / "COPYING.LESSER", tree / "COPYING.LESSER")
         (tree / "src/maketools").mkdir(parents=True)
-        shutil.copy2(
-            source / "src/maketools/module_header.py",
-            tree / "src/maketools/module_header.py",
-        )
-        for plugin in ("openaccPTM",):
-            (tree / "plugins" / plugin / "src").mkdir(parents=True)
+        for name in ("module_header.py", "resolve-modules.awk", "publish-install"):
+            shutil.copy2(source / "src/maketools" / name, tree / "src/maketools" / name)
         for module, kind in (
             ("tools", "always"),
             ("policy-fixture", "default-off"),
@@ -480,6 +581,7 @@ class ModuleOptions(unittest.TestCase):
         shutil.copy2(source / "configure", tree / "configure")
         shutil.copy2(source / "Makefile", tree / "Makefile")
         shutil.copy2(source / "extensions/Makefile", tree / "extensions/Makefile")
+        shutil.copy2(source / "extensions/install.mk", tree / "extensions/install.mk")
         env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent), env["PATH"]))
         configure = [
             "bash",
@@ -569,7 +671,7 @@ class ModuleOptions(unittest.TestCase):
                 "policy-dependency",
                 "-q",
             ],
-            env=dict(env, PLUMED_PLUGIN_PATH=str(prefix / "lib/plumed/plugins")),
+            env=dict(env, PLUMED_MODULE_PATH=str(prefix / "lib/plumed/plugins")),
             capture_output=True,
             check=False,
             timeout=30,
@@ -587,7 +689,7 @@ class ModuleOptions(unittest.TestCase):
                 "-q",
             ],
             check=False,
-            env=dict(env, PLUMED_PLUGIN_PATH=str(prefix / "lib/plumed/plugins")),
+            env=dict(env, PLUMED_MODULE_PATH=str(prefix / "lib/plumed/plugins")),
             capture_output=True,
             timeout=30,
         )

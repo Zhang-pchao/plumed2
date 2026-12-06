@@ -1,5 +1,5 @@
 name: adjmat
-type: default-off
+type: default-on
 use: [core, tools]
 authors: Gareth Tribello
 description: methods for calculating adjacency matrices
@@ -8,6 +8,6 @@ tags:
   MATRIX: action that calculates an adjacency matrix between atoms
 
 # Packaging options: see conda/module-options.md.
-# OpenACC acceleration is compiled separately in plugins/openaccPTM.
+# OpenACC acceleration is in the gpu_openacc module (an extension compiled with nvc++).
 # This CPU module does not require the NVIDIA HPC SDK.
 conda: {}

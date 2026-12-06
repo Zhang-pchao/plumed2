@@ -24,6 +24,7 @@ LISTS = (
 )
 DEFAULTS = {
     "dummy_package": False,
+    "publish": True,
     "test_force_requirements": False,
     "test_hardware": "none",
 }
@@ -35,7 +36,7 @@ def validate_backend(policy, backend, directory):
         "native": set(),
         "cuda": set(),
         "python": set(),
-        "openacc_ptm": {"make_args"},
+        "openacc": set(),
     }[backend]
     for key in {"configure_flags", "make_args"} - supported:
         if policy[key]:
@@ -49,8 +50,6 @@ def read_policy(directory, metadata=None):
     result.update(DEFAULTS)
     result["variants"] = {}
     declaration = directory / "module.yml"
-    if not declaration.exists():
-        declaration = directory / "plugin.yml"
     if metadata is None:
         if not declaration.exists():
             return result
@@ -107,7 +106,7 @@ def read_policy(directory, metadata=None):
                     result[target] = values
                 else:
                     raise ValueError(f"{declaration}: invalid test setting {name}")
-        elif key == "dummy_package" and isinstance(value, bool):
+        elif key in ("dummy_package", "publish") and isinstance(value, bool):
             result[key] = value
         elif key in LISTS and not key.startswith("test_"):
             result[key] = string_list(value)
@@ -119,6 +118,7 @@ def read_policy(directory, metadata=None):
         "--libdir",
         "--includedir",
         "--enable-modules",
+        "--with-module-placement",
         "--disable-modules",
         "--with-extension-base",
         "--enable-extension-modules",

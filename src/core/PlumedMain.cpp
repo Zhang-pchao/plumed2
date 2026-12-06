@@ -381,6 +381,11 @@ void traceActionNonFinite(const ActionSet& actions, const Action& trigger,
     throw value;
   }
 
+  if(words[0]=="test_nested_empty") {
+    // No active exception: the generated nested_exception has a null pointer.
+    std::throw_with_nested(std::runtime_error(what));
+  }
+
   if(words[0]=="test_nested1") {
     try {
       throw Exception(std::string("inner ")+what);
@@ -854,7 +859,7 @@ void PlumedMain::cmd(std::string_view word,const TypesafePtr & val) {
       break;
       case cmd_getApiVersion:
         CHECK_NOTNULL(val,word);
-        val.set(int(14));
+        val.set(int(15));
         break;
       case cmd_getInputBuilderJSONLength: {
         CHECK_NOTNULL(val,word);
@@ -1163,6 +1168,19 @@ void PlumedMain::cmd(std::string_view word,const TypesafePtr & val) {
         CHECK_NOTNULL(val,word);
         plumedQuantityToMD( "energy", getBias(), val );
         break;
+      case cmd_getWork:
+        CHECK_INIT(initialized,word);
+        CHECK_NOTNULL(val,word);
+        if(!workNotComputedWarned && !workNotComputed.empty()) {
+          log<<"WARNING: the MD code asks for the work done by the biases, but these time-dependent biases do not compute their work:";
+          for(const auto & a : workNotComputed) {
+            log<<" "<<a;
+          }
+          log<<". The work is not complete, and the energy that the MD code computes with it is not conserved\n";
+          workNotComputedWarned=true;
+        }
+        plumedQuantityToMD( "energy", getWork(), val );
+        break;
       case cmd_checkModule:
         CHECK_NOTNULL(val,word);
         plumed_assert(nw==2);
@@ -1449,6 +1467,9 @@ void PlumedMain::readInputWords(const std::vector<std::string> & words, const bo
   } else {
     std::vector<std::string> interpreted(words);
     Tools::interpretLabel(interpreted);
+    if(autoloadActions && !interpreted.empty()) {
+      resolveAction(interpreted[0]);
+    }
     auto action=actionRegister().create(dlloader.getHandles(),ActionOptions(*this,interpreted));
     if(!action) {
       std::string msg;
@@ -2100,6 +2121,10 @@ double PlumedMain::getWork() const {
   return work;
 }
 
+void PlumedMain::workNotComputedBy(const Action& action,const std::string& hint) {
+  workNotComputed.push_back(action.getName()+" "+action.getLabel()+(hint.empty() ? "" : " ("+hint+")"));
+}
+
 FILE* PlumedMain::fopen(const char *path, const char *mode) {
   std::string mmode(mode);
   std::string ppath(path);
@@ -2323,6 +2348,10 @@ void PlumedMain::getKeywordsForAction( const std::string& action, Keywords& keys
 
 bool PlumedMain::checkAction(const std::string& action) const {
   return actionRegister().check(dlloader.getHandles(),action);
+}
+
+bool PlumedMain::resolveAction(const std::string& action) {
+  return checkAction(action) || (autoloadActions && ModuleLoader::loadAction(action,dlloader));
 }
 
 const std::vector<void*>& PlumedMain::getLoadedLibraryHandles() const {

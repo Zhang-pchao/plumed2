@@ -17,20 +17,13 @@ AC_PREREQ([2.69])
 AC_INIT([PLUMED], [2])
 
 AC_ARG_WITH([extension-base],
-  AS_HELP_STRING([--with-extension-base=PREFIX], [build extensions only, against an installed exact-compatible base]))
+  AS_HELP_STRING([--with-extension-base=PREFIX_OR_EXECUTABLE], [build extensions only, against an installed exact-compatible base]))
 AC_ARG_ENABLE([extension-modules],
   AS_HELP_STRING([--enable-extension-modules=LIST], [colon-separated extension modules (requires --with-extension-base)]))
 
-# Extension-only builds reuse the installed base's compiler/ABI configuration.
-# Dispatch before ordinary configure probes or module-selection mutations.
-for plumed_option in "$[]@"; do
-  case "$plumed_option" in
-    --with-extension-base=*)
-      rm -f confdefs.h
-      exec python3 "$(dirname "$[]0")/extensions/configure.py" "$[]@"
-      ;;
-  esac
-done
+plumed_usable_extension_python() {
+  "$[]1" -c 'import sys; sys.exit(sys.version_info.major != 3 or sys.version_info.minor < 8)'
+}
 
 ##################################################################
 # In order to add m4 macros, put then in a m4 directory and include them here.
@@ -60,6 +53,50 @@ AC_ARG_ENABLE([$1],
 )
 ])
 
+# The last arguments describe the automatic choice and the explicit request.
+AC_DEFUN([PLUMED_CONFIG_MODE], [
+AC_ARG_ENABLE([$1],
+  AS_HELP_STRING([--enable-$1@<:@=auto|yes|no@:>@],
+    [$2 (default: auto, $3); ]m4_default([$4], [yes requires it])),
+  [case "${enableval}" in
+    (auto|yes|no) ;;
+    (*) AC_MSG_ERROR([wrong argument to --enable-$1 (expected auto, yes, or no)]) ;;
+  esac],
+  [enable_[]m4_bpatsubst([$1], [-], [_])=auto])
+])
+
+AC_DEFUN([PLUMED_CONFIG_LIBRARY], [
+PLUMED_CONFIG_MODE([$1], [search for $2], m4_default([$3], [when a selected module needs it]), [$4])
+])
+
+# Keep the existing boolean used by build checks while retaining the request.
+AC_DEFUN([PLUMED_CONFIG_FEATURE], [
+PLUMED_CONFIG_MODE([$1], [$2], [$3], [$4])
+m4_bpatsubst([$1], [-], [_])=false
+if test "$enable_[]m4_bpatsubst([$1], [-], [_])" != no; then
+  m4_bpatsubst([$1], [-], [_])=true
+fi
+])
+
+AC_DEFUN([PLUMED_REQUIRE_FEATURE], [
+if test "$enable_[]m4_bpatsubst([$1], [-], [_])" = yes && ! { $2; }; then
+  AC_MSG_ERROR([--enable-$1=yes $3. See config.log for probe details.])
+fi
+])
+
+# Requires module_needs_feature, defined after reading the module requirements.
+AC_DEFUN([PLUMED_SELECT_LIBRARY_PROBE], [
+$1=false
+if test "$enable_$1" = yes ||
+   { test "$enable_$1" = auto && module_needs_feature $2; }; then
+  $1=true
+fi
+])
+
+AC_DEFUN([PLUMED_REQUIRE_LIBRARY], [
+PLUMED_REQUIRE_FEATURE([$1], [test "$__PLUMED_HAS_$2" = yes], [requires a usable $3 installation])
+])
+
 # PLUMED_CHECK_CXXFLAG(flag)
 # use it to check if a flag is available on this compiler
 AC_DEFUN([PLUMED_CHECK_CXXFLAG], [
@@ -70,9 +107,11 @@ AC_DEFUN([PLUMED_CHECK_CXXFLAG], [
     [
       AC_LINK_IFELSE([AC_LANG_PROGRAM([])],
         [AC_MSG_RESULT([yes])],
-        [AC_MSG_RESULT([not linking]); CXXFLAGS="$save_CXXFLAGS"])
+        [AC_MSG_RESULT([not linking]); CXXFLAGS="$save_CXXFLAGS"
+         $2])
     ],
-    [AC_MSG_RESULT([no]); CXXFLAGS="$save_CXXFLAGS"]
+    [AC_MSG_RESULT([no]); CXXFLAGS="$save_CXXFLAGS"
+     $2]
   )
 ])
 
@@ -102,7 +141,8 @@ AC_DEFUN([PLUMED_CHECK_LDFLAGS], [
   AC_MSG_CHECKING([whether LDFLAGS can contain $1])
   AC_LINK_IFELSE([AC_LANG_PROGRAM([])],
     [AC_MSG_RESULT([yes])],
-    [AC_MSG_RESULT([no]); LDFLAGS="$save_LDFLAGS"])
+    [AC_MSG_RESULT([no]); LDFLAGS="$save_LDFLAGS"
+     $2])
 ])
 
 # PLUMED_SEARCH_LIBS(function,search-libs[,action-if-found][,action-if-not-found][,other-libraries])
@@ -116,7 +156,7 @@ AC_DEFUN([PLUMED_SEARCH_LIBS], [
   fi
 ])
 
-# PLUMED_CHECK_PACKAGE(header,function,define[,library])
+# PLUMED_CHECK_PACKAGE(header,function,define[,library,quiet])
 # first we check if the header is present. if so, we check if the given function can be found.
 # if it cannot be found and the fourth argument (library) has been supplied, we look for it
 # in the library. finally, we set the define flag
@@ -129,17 +169,18 @@ AC_DEFUN([PLUMED_CHECK_PACKAGE], [
     if test $found = ok ; then
        AC_DEFINE([$3])
        $3=yes
-    else
-       AC_MSG_WARN([cannot enable $3])
+    m4_ifblank([$5], [else
+       AC_MSG_WARN([cannot enable $3])])
     fi
 ])
 
-# PLUMED_CHECK_CXX_PACKAGE(name,program,define[,library,multiple_libraries])
+# PLUMED_CHECK_CXX_PACKAGE(name,program,define[,library,multiple_libraries,quiet])
 # Similar to PLUMED_CHECK_PACKAGE but suitable for checking C++ libraries.
 # Name is just a string used in the configure log
 # program is a string containing a short C++ program that should compiled.
 # If present and necessary, library is also linked.
 # If multiple_libraries is true check the program using all the libraries specified in `library` rather than as alternatives one at a time.
+# If quiet is set, report failure through the probe result without an additional warning.
 AC_DEFUN([PLUMED_CHECK_CXX_PACKAGE], [
     found=ko
     $3=no
@@ -201,7 +242,7 @@ AC_DEFUN([PLUMED_CHECK_CXX_PACKAGE], [
       AC_DEFINE([$3])
       $3=yes
     else
-      AC_MSG_WARN([cannot enable $3])
+      m4_ifblank([$6], [AC_MSG_WARN([cannot enable $3])])
       LIBS="$save_LIBS"
     fi
 ])
@@ -213,8 +254,6 @@ AC_DEFUN([PLUMED_CHECK_CXX_PACKAGE], [
 AC_DEFUN([PLUMED_OPENMP],
 [
   OPENMP_[]_AC_LANG_PREFIX[]FLAGS=
-  AC_ARG_ENABLE([openmp],
-    [AS_HELP_STRING([--disable-openmp], [do not use OpenMP])])
   if test "$enable_openmp" != no; then
     AC_CACHE_CHECK([for $[]_AC_CC[] option to support OpenMP],
       [ac_cv_prog_[]_AC_LANG_ABBREV[]_openmp],
@@ -253,11 +292,51 @@ AC_DEFUN([PLUMED_OPENMP],
       *)
 	OPENMP_[]_AC_LANG_PREFIX[]FLAGS=$ac_cv_prog_[]_AC_LANG_ABBREV[]_openmp ;;
     esac
+    PLUMED_REQUIRE_FEATURE([openmp], [test "$ac_cv_prog_[]_AC_LANG_ABBREV[]_openmp" != unsupported], [requires a compiler and runtime with OpenMP support])
   fi
   AC_SUBST([OPENMP_]_AC_LANG_PREFIX[FLAGS])
 ])
 
 ##################################################################
+
+# Parse the shared GPU options before dispatching to the extension builder.
+PLUMED_CONFIG_MODE([hip], [use HIP for modules with the CUDA toolchain], [try CUDA first and fall back to HIP],
+  [yes requires HIP and no uses CUDA only])
+AC_ARG_WITH([cudart],
+  AS_HELP_STRING([--with-cudart=static|shared],[CUDA runtime for modules with toolchain cuda (default: static in a native build, shared against an installed base)]),
+  [case "$withval" in
+   (static|shared) ;;
+   (*) AC_MSG_ERROR([wrong argument to --with-cudart: $withval (static or shared)]) ;;
+   esac])
+
+plumed_default_openacc() {
+  : "${NVCXX:=nvc++}" "${ACCTARGET:=gpu}"
+}
+
+# Reuse the base configuration before running any native probes.
+if test "${with_extension_base-no}" != no; then
+  # Reject native-only options because extensions inherit the base settings.
+  for plumed_option do
+    case "$plumed_option" in
+      --with-extension-base=*|--enable-extension-modules=*|--with-cudart=*|--prefix=*|\
+      --enable-hip|--enable-hip=*|--disable-hip|\
+      PYTHON_BIN=*|NVCC=*|HIPCC=*|CUDACXX=*|NVCCFLAGS=*|HIP_ARCHITECTURES=*|CUDA_LIBDIR=*|\
+      NVCXX=*|ACCTARGET=*|NVCXXFLAGS=*) ;;
+      *) AC_MSG_ERROR([unsupported extension configure argument: $plumed_option (see extensions/README.md)]) ;;
+    esac
+  done
+  test -n "$with_extension_base" || AC_MSG_ERROR([--with-extension-base needs a prefix])
+  test -n "$enable_extension_modules" || AC_MSG_ERROR([--enable-extension-modules is required])
+  if ! plumed_usable_extension_python python3; then
+    AC_MSG_ERROR([building separate extensions requires Python 3.8 or newer])
+  fi
+  plumed_default_openacc
+  export NVCXX ACCTARGET
+  rm -f confdefs.h
+  exec python3 "$srcdir/extensions/configure.py" "$with_extension_base" \
+    "$enable_extension_modules" "$prefix" "$enable_hip" "${with_cudart:-shared}"
+fi
+: "${with_cudart:=static}"
 
 src/maketools/module-header check-obsolete src ||
   AC_MSG_ERROR([obsolete module declaration])
@@ -268,10 +347,59 @@ for modules_file in src/*/module.yml; do
     AC_MSG_ERROR([invalid module declaration $modules_file])
 done
 
+module_placements=" "
+AC_ARG_WITH([module-placement],
+  [AS_HELP_STRING([--with-module-placement=MODULE=PLACEMENT,...],
+    [override native module placement with kernel or extension])], [
+  if test "$withval" != no; then
+    for placement_entry in $(printf '%s\n' "$withval" | tr ',' ' '); do
+      placement_module=${placement_entry%%=*}
+      placement_target=${placement_entry#*=}
+      placement_file="src/$placement_module/module.yml"
+      if ! printf '%s\n' "$placement_module" | grep -Eq '^[[a-z]][[a-z0-9_-]]*$' ||
+         test ! -f "$placement_file"; then
+        AC_MSG_ERROR([unknown module in placement override: $placement_module])
+      fi
+      case "$placement_target" in
+        (kernel)
+          if test "$(src/maketools/module-header toolchain "$placement_file")" = openacc; then
+            AC_MSG_ERROR([$placement_module requires separate OpenACC placement])
+          fi ;;
+        (extension)
+          if test "$(src/maketools/module-header type "$placement_file")" = always; then
+            AC_MSG_ERROR([$placement_module must be built into the kernel])
+          fi ;;
+        (*) AC_MSG_ERROR([invalid placement for $placement_module: expected kernel or extension]) ;;
+      esac
+      module_placements=$(printf '%s\n' "$module_placements" |
+        sed "s/ $placement_module=kernel / /g; s/ $placement_module=extension / /g")
+      module_placements="$module_placements$placement_module=$placement_target "
+    done
+  fi
+])
+plumed_module_placement() {
+  case "$module_placements" in
+    (*" $[]1=kernel "*) echo any ;;
+    (*" $[]1=extension "*) echo extension ;;
+    (*)
+      # Builds without extension support can compile supported toolchains
+      # directly into the kernel when there is no explicit placement override.
+      if { test "$shared" != true || test "$__PLUMED_HAS_DLOPEN" != yes; } &&
+         test "$(src/maketools/module-header toolchain "src/$[]1/module.yml")" != openacc; then
+        echo any
+      else
+        src/maketools/module-header placement "src/$[]1/module.yml"
+      fi
+      ;;
+  esac
+}
+
 # These are overrides, not a snapshot: new modules retain their live defaults.
 PLUMED_MODULE_ENABLED=" "
 PLUMED_MODULE_DISABLED=" "
 modules_excluded=" "
+modules_requested=" "
+modules_mode=reset
 plumed_module_enable() {
   PLUMED_MODULE_ENABLED=`echo "$PLUMED_MODULE_ENABLED" | sed "s/ $[]1 / /g"`
   PLUMED_MODULE_ENABLED="$PLUMED_MODULE_ENABLED$[]1 "
@@ -284,7 +412,9 @@ plumed_module_disable() {
 }
 
 AC_ARG_ENABLE([modules],
-  AS_HELP_STRING([--enable-modules], [all/none/reset or : separated list such as +crystallization:-ves default: reset; missing dependencies are enabled with warnings, explicit exclusions are errors]),
+  AS_HELP_STRING([--enable-modules], [choose modules with a colon-separated expression (default: reset).
+    +NAME requires a module alongside the current selection. -NAME excludes it.
+    all also considers default-off modules. none starts with always-enabled modules, as in none:+bias.]),
   [
    if test "${enableval}" = yes ; then
      enableval=reset
@@ -310,6 +440,8 @@ AC_ARG_ENABLE([modules],
      case "$modules_mod" in
      (none|all|reset)
        modules_excluded=" "
+       modules_requested=" "
+       modules_mode=$modules_mod
        PLUMED_MODULE_ENABLED=" "
        PLUMED_MODULE_DISABLED=" "
        AC_MSG_NOTICE([Setting modules to ${modules_mod}])
@@ -320,11 +452,7 @@ AC_ARG_ENABLE([modules],
          case "$modules_mod:$modules_kind" in
            (none:default-on) plumed_module_disable "$modules_name" ;;
            (all:default-off)
-             # Other toolchains and extension-only modules must be requested by name.
-             if test "$(src/maketools/module-header toolchain "$modules_file")" = cxx &&
-                test "$(src/maketools/module-header placement "$modules_file")" = any; then
-               plumed_module_enable "$modules_name"
-             fi ;;
+             plumed_module_enable "$modules_name" ;;
          esac
        done ;;
      (-*)
@@ -339,6 +467,7 @@ AC_ARG_ENABLE([modules],
          (*" $modules_mod "*) ;;
          (*) modules_excluded="$modules_excluded$modules_mod " ;;
        esac
+       modules_requested=$(echo "$modules_requested" | sed "s/ $modules_mod / /g")
        AC_MSG_NOTICE([Disabling module ${modules_mod}])
        plumed_module_disable "$modules_mod" ;;
      (+*)
@@ -347,6 +476,10 @@ AC_ARG_ENABLE([modules],
          AC_MSG_ERROR([trying to add module $modules_mod which does not exist])
        fi
        modules_excluded=`echo "$modules_excluded" | sed "s/ $modules_mod / /g"`
+       case "$modules_requested" in
+         (*" $modules_mod "*) ;;
+         (*) modules_requested="$modules_requested$modules_mod " ;;
+       esac
        AC_MSG_NOTICE([Enabling module ${modules_mod}])
        plumed_module_enable "$modules_mod" ;;
      (*)
@@ -354,6 +487,10 @@ AC_ARG_ENABLE([modules],
          AC_MSG_ERROR([trying to add module $modules_mod which does not exist])
        fi
        modules_excluded=`echo "$modules_excluded" | sed "s/ $modules_mod / /g"`
+       case "$modules_requested" in
+         (*" $modules_mod "*) ;;
+         (*) modules_requested="$modules_requested$modules_mod " ;;
+       esac
        AC_MSG_NOTICE([Enabling module ${modules_mod}])
        plumed_module_enable "$modules_mod" ;;
      esac
@@ -363,6 +500,20 @@ AC_ARG_ENABLE([modules],
   []
 )
 
+
+# Capability-dependent defaults enter the probes as candidates. The make
+# selector needs a configured result before enabling them.
+if test "$modules_mode" != none ; then
+  for modules_file in src/*/module.yml; do
+    test "$(src/maketools/module-header selection "$modules_file")" = 'default-on checked' || continue
+    modules_name=${modules_file%/module.yml}
+    modules_name=${modules_name#src/}
+    case "$modules_excluded" in
+      (*" $modules_name "*) continue ;;
+    esac
+    plumed_module_enable "$modules_name"
+  done
+fi
 
 # Evaluate dependencies only after the complete ordered selection expression.
 # The resolver checks conflicts before printing any automatic additions.
@@ -380,12 +531,34 @@ fi
 }
 # Autoconf has already parsed enable_kenref; include this alternate module
 # entry point before compiler/library probes, too.
-if test "$enable_kenref" = yes; then
-  case "$modules_excluded" in
-    (*" kenref "*) AC_MSG_ERROR([kenref is explicitly disabled but --enable-kenref was given]) ;;
-  esac
-  plumed_module_enable kenref
-fi
+case "$enable_kenref" in
+  (yes)
+    case "$modules_excluded" in
+      (*" kenref "*) AC_MSG_ERROR([kenref is explicitly disabled but --enable-kenref was given]) ;;
+    esac
+    modules_requested="${modules_requested}kenref "
+    plumed_module_enable kenref ;;
+  (no) modules_excluded="${modules_excluded}kenref " ;;
+esac
+plumed_skip_unavailable_modules() {
+  modules_skipped=$(src/maketools/resolve-modules src "$PLUMED_MODULE_ENABLED" "$PLUMED_MODULE_DISABLED" "$modules_requested" filter "$modules_unavailable") ||
+    AC_MSG_ERROR([cannot satisfy module requirements])
+  if test -n "$modules_skipped"; then
+    while read -r modules_name modules_reason; do
+      AC_MSG_NOTICE([Skipping module $modules_name: $modules_reason])
+      plumed_module_disable "$modules_name"
+    done <<_PLUMED_SKIPPED
+$modules_skipped
+_PLUMED_SKIPPED
+  fi
+}
+# Treat a user's exclusion like any other unavailable hard dependency for
+# automatic candidates. A named request still reports the dependency chain.
+modules_unavailable=
+for modules_name in $modules_excluded; do
+  modules_unavailable="$modules_unavailable $modules_name:excluded"
+done
+test -z "$modules_unavailable" || plumed_skip_unavailable_modules
 plumed_resolve_modules
 AC_MSG_NOTICE([Module overrides: PLUMED_MODULE_ENABLED=$PLUMED_MODULE_ENABLED PLUMED_MODULE_DISABLED=$PLUMED_MODULE_DISABLED])
 
@@ -393,17 +566,15 @@ AC_MSG_NOTICE([Module overrides: PLUMED_MODULE_ENABLED=$PLUMED_MODULE_ENABLED PL
 
 # set enable flags for ./configure
 
-# This can be disabled when configuring within a package manager
-# such as macports to make sure that only libraries explicitly
-# listed in LDFLAGS are linked
-PLUMED_CONFIG_ENABLE([libsearch],[search for libraries],[yes])
+# Package builds can disable discovery and supply libraries in LIBS.
+# STATIC_LIBS supplies the separate runtime-wrapper and host-engine links.
+PLUMED_CONFIG_ENABLE([libsearch], [library searches that add flags during probes], [yes])
 
-# This can be disabled to avoid the extra tests for static patching.
-# In the future, when this is disabled, we could disable the "--static" flag
-# of "plumed patch"
-PLUMED_CONFIG_ENABLE([static-patch],[allow statically linking plumed],[yes])
+# The host engine's C or Fortran compiler may need an explicit C++ runtime
+# library when linking PLUMED statically. These probes can add it to LIBS.
+PLUMED_CONFIG_FEATURE([static-patch], [check C and Fortran linking of C++ objects for static patching], [warn on failed checks], [yes requires successful checks])
 
-PLUMED_CONFIG_ENABLE([doc],[documentation],[yes])
+PLUMED_CONFIG_FEATURE([doc], [generate documentation], [when Doxygen is usable])
 PLUMED_CONFIG_ENABLE([pdfdoc],[pdf version of the manual],[no])
 PLUMED_CONFIG_ENABLE([debug],[debugging],[no])
 PLUMED_CONFIG_ENABLE([gcov],[gcov to estimate code coverage],[no])
@@ -425,50 +596,56 @@ AC_ARG_ENABLE([cxx],
     cxx_level="17"
   ]
 )
-PLUMED_CONFIG_ENABLE([basic-warnings],[basic warnings],[yes])
+PLUMED_CONFIG_FEATURE([basic-warnings], [enable basic compiler warnings], [when the compiler accepts them])
 PLUMED_CONFIG_ENABLE([fussy],[fussy warnings, ignored if basic-warnings is disabled],[no])
 PLUMED_CONFIG_ENABLE([debug-glibcxx],[enable boundary check],[no])
-PLUMED_CONFIG_ENABLE([shared],[shared libs],[yes])
-PLUMED_CONFIG_ENABLE([dependency-tracking],[dependency tracking],[yes])
-PLUMED_CONFIG_ENABLE([no-gnu-unique],[a flag to avoid gnu unique symbols],[yes])
-PLUMED_CONFIG_ENABLE([rpath],[store rpath (Linux)],[yes])
+PLUMED_CONFIG_FEATURE([shared], [build shared libraries], [when supported by the platform and linker])
+PLUMED_CONFIG_FEATURE([dependency-tracking], [track header dependencies], [when the compiler supports it])
+PLUMED_CONFIG_FEATURE([no-gnu-unique], [avoid GNU unique symbols with -fno-gnu-unique], [when the compiler accepts the flag])
+PLUMED_CONFIG_FEATURE([rpath], [store the library runtime path], [on Linux when supported])
 PLUMED_CONFIG_ENABLE([absolute-soname],[store absolute soname (Linux only - this is the default behavior on OSX). Only enable for testing!],[no])
-PLUMED_CONFIG_ENABLE([absolute-install-name],[store absolute relative (OSX only - disable to have a behavior similar to Linux). Only disable for testing!],[yes])
-PLUMED_CONFIG_ENABLE([loader-path],[use @loader_path to find libplumedKernel.dylib (OSX only)],[yes])
-PLUMED_CONFIG_ENABLE([bsymbolic],[use -Bsymbolic flag in making shared libraries (Linux only)],[yes])
-PLUMED_CONFIG_ENABLE([ld-r],[group object files],[yes])
-PLUMED_CONFIG_ENABLE([ar-cr],[use ar to build libplumedWrapper.a],[yes])
-PLUMED_CONFIG_ENABLE([static-archive],[try to build libplumed.a for static linking],[yes])
-PLUMED_CONFIG_ENABLE([asmjit],[enable embedded asmjit],[yes])
-PLUMED_CONFIG_ENABLE([mpi],[search for mpi],[yes])
-thread_mpi_request=auto
-AC_ARG_ENABLE([thread-mpi],
-  AS_HELP_STRING([--enable-thread-mpi], [enable the internal thread-MPI provider; conflicts with native MPI]),
-  [case "${enableval}" in
-     (yes) thread_mpi_request=yes ;;
-     (no)  thread_mpi_request=no ;;
-     (*) AC_MSG_ERROR([wrong argument to --enable-thread-mpi]) ;;
-   esac],
-  [])
-PLUMED_CONFIG_ENABLE([external-lapack],[search for external lapack],[yes])
-PLUMED_CONFIG_ENABLE([external-blas],[search for external blas],[yes])
-PLUMED_CONFIG_ENABLE([zlib],[search for zlib],[yes])
-PLUMED_CONFIG_ENABLE([dlopen],[search for dlopen],[yes])
-PLUMED_CONFIG_ENABLE([dladdr],[search for dladdr],[yes])
-PLUMED_CONFIG_ENABLE([rtld_default],[search for RTLD_DEFAULT macro],[yes])
-PLUMED_CONFIG_ENABLE([subprocess],[search for functions needed to manage a subprocess],[yes])
-PLUMED_CONFIG_ENABLE([execinfo],[search for execinfo],[yes])
-PLUMED_CONFIG_ENABLE([boost_serialization],[search for boost serialization],[no])
-PLUMED_CONFIG_ENABLE([fftw],[search for fftw],[yes])
-PLUMED_CONFIG_ENABLE([python],[search for python],[yes])
-PLUMED_CONFIG_ENABLE([libtorch],[search for libtorch],[no]) #added by luigibonati
-PLUMED_CONFIG_ENABLE([libmetatomic],[search for libmetatomic],[no])
-PLUMED_CONFIG_ENABLE([libitensor],[search for libitensor],[no])
-PLUMED_CONFIG_ENABLE([libhdf5],[search for libhdf5 (needed for the HDF5 tables, files with extension .h5)],[yes])
-PLUMED_CONFIG_ENABLE([system-gemmi],[the gemmi CIF parser installed in the system instead of the copy in src/gemmi],[no])
-PLUMED_CONFIG_ENABLE([libchemfiles],[search for chemfiles, to read more trajectory formats in driver and benchmark],[no])
+PLUMED_CONFIG_FEATURE([absolute-install-name], [use an absolute shared-library install name], [on macOS])
+PLUMED_CONFIG_FEATURE([loader-path], [use @loader_path for libplumedKernel.dylib], [on macOS])
+PLUMED_CONFIG_FEATURE([bsymbolic], [link shared libraries with -Bsymbolic], [on Linux when the linker supports it])
+PLUMED_CONFIG_FEATURE([ld-r], [group object files with ld -r], [when the linker supports it])
+PLUMED_CONFIG_FEATURE([ar-cr], [build libplumedWrapper.a with ar], [when supported])
+PLUMED_CONFIG_FEATURE([static-archive], [build libplumed.a for static linking], [when the archive can be linked])
+PLUMED_CONFIG_FEATURE([asmjit], [enable embedded AsmJit], [on supported architectures and platforms])
+PLUMED_CONFIG_FEATURE([mpi], [build with native MPI], [when usable unless thread-MPI is required])
+PLUMED_CONFIG_MODE([thread-mpi], [build with the internal thread-MPI provider], [when native MPI is unavailable and POSIX threads work])
+PLUMED_CONFIG_MODE([openmp], [enable OpenMP], [when the compiler and runtime support it])
+if test "$enable_thread_mpi" = yes; then
+  if test "$enable_mpi" = yes; then
+    AC_MSG_ERROR([--enable-thread-mpi=yes conflicts with --enable-mpi=yes])
+  fi
+  mpi=false
+fi
+PLUMED_CONFIG_LIBRARY([external-lapack],[external LAPACK],[fall back to the bundled copy])
+PLUMED_CONFIG_LIBRARY([external-blas],[external BLAS],[fall back to the bundled copy])
+PLUMED_CONFIG_LIBRARY([zlib],[zlib],[always probe])
+PLUMED_CONFIG_FEATURE([dlopen], [enable dynamic library loading], [when dlopen is usable])
+PLUMED_CONFIG_FEATURE([dladdr], [enable library path discovery], [when dladdr is usable])
+PLUMED_CONFIG_FEATURE([rtld_default], [enable default-scope symbol lookup], [when RTLD_DEFAULT is usable])
+PLUMED_CONFIG_FEATURE([subprocess], [enable POSIX subprocess support], [when the required APIs are usable])
+PLUMED_CONFIG_FEATURE([execinfo], [enable backtraces], [when execinfo.h and backtrace are usable])
+PLUMED_CONFIG_LIBRARY([boost_serialization],[Boost Serialization])
+PLUMED_CONFIG_LIBRARY([fftw],[FFTW])
+PLUMED_CONFIG_FEATURE([python], [enable Python interpreter discovery], [when the wrapper or a selected module needs it])
+PLUMED_CONFIG_FEATURE([python-wrapper], [build the Python interface], [when Python and its build packages are usable])
+PLUMED_CONFIG_LIBRARY([libtorch],[LibTorch])
+PLUMED_CONFIG_LIBRARY([libmetatomic],[LibMetatomic])
+PLUMED_CONFIG_LIBRARY([libitensor],[ITensor])
+PLUMED_CONFIG_LIBRARY([libhdf5],[HDF5 for HDF5 tables and TT-Sketch],[always probe])
+AC_ARG_ENABLE([system-gemmi],
+  AS_HELP_STRING([--enable-system-gemmi], [alias for --enable-external-gemmi]),
+  [if test "${enable_external_gemmi+set}" = set && test "$enable_external_gemmi" != "$enableval"; then
+    AC_MSG_ERROR([conflicting values for --enable-external-gemmi and --enable-system-gemmi])
+  fi
+  enable_external_gemmi=$enableval])
+PLUMED_CONFIG_LIBRARY([external-gemmi],[external Gemmi headers],[fall back to the bundled copy])
+PLUMED_CONFIG_LIBRARY([libchemfiles],[Chemfiles for additional trajectory formats],[always probe])
 PLUMED_CONFIG_ENABLE([linuxperf],[activate the compile options for a more accurate report with perf on linux],[no])
-PLUMED_CONFIG_ENABLE([kenref],[enable the KEnRef pathway (compile the kenref module + find/link libkenref_core); equivalent to --enable-modules=+kenref],[no]) # Added by Amr Alhossary
+PLUMED_CONFIG_LIBRARY([kenref],[an installed KEnRef library],[when the module is selected],[yes requires KEnRef and permits fetching])
 # KEnRef find-or-fetch controls: with --enable-kenref, if kenref_core is not already installed, configure
 # clones the KEnRef repo and delegates the build to its own CMake. Override the source / coordinates here.
 AC_ARG_WITH([kenref-src],
@@ -482,14 +659,6 @@ dnl its own builds. Set it explicitly for a portable binary (e.g. KENREF_ACCEL=A
 AC_ARG_VAR([KENREF_ACCEL],[ACCEL/SIMD width to build the fetched kenref_core with (default: auto-detect this machine's SIMD)])
 
 # modules with "toolchain: cuda" in module.yml (e.g. --enable-modules=+gpu_cuda_hip)
-PLUMED_CONFIG_ENABLE([hip],[compile the modules with toolchain cuda with hipcc, for AMD GPUs, instead of nvcc],[no])
-AC_ARG_WITH([cudart],
-  AS_HELP_STRING([--with-cudart=static|shared],[CUDA runtime linked into the kernel when it contains modules with toolchain cuda (not with --enable-hip), default: static]),
-  [case "$withval" in
-   (static|shared) ;;
-   (*) AC_MSG_ERROR([wrong argument to --with-cudart: $withval (static or shared)]) ;;
-   esac],
-  [with_cudart=static])
 AC_ARG_VAR(NVCC,[CUDA compiler for the modules with toolchain cuda - default: nvcc])
 AC_ARG_VAR(NVCC_CCBIN,[host compiler given to nvcc with -ccbin - default: CXX without ccache])
 AC_ARG_VAR(HIPCC,[HIP compiler for the modules with toolchain cuda with --enable-hip - default: hipcc])
@@ -565,7 +734,9 @@ fi
 
 if test $basic_warnings = true
 then
-  PLUMED_CHECK_CXXFLAG([-Wall])
+  basic_warnings_supported=yes
+  PLUMED_CHECK_CXXFLAG([-Wall], [basic_warnings_supported=no])
+  PLUMED_REQUIRE_FEATURE([basic-warnings], [test "$basic_warnings_supported" = yes], [requires compiler support for -Wall])
   PLUMED_CHECK_CXXFLAG([-pedantic])
   PLUMED_CHECK_CXXFLAG([-Wno-unknown-pragmas])
   if test $fussy = true
@@ -660,6 +831,7 @@ else
 fi
 
 if test "$disable_dependency_tracking" = yes ; then
+  PLUMED_REQUIRE_FEATURE([dependency-tracking], [false], [requires compiler support for -MM -MF])
   AC_MSG_WARN([dependencies tracking disabled - always make clean before make])
 else
   AC_MSG_NOTICE([dependency tracking enabled])
@@ -668,7 +840,9 @@ fi
 
 if test "$no_gnu_unique" = true
 then
-  PLUMED_CHECK_CXXFLAG([-fno-gnu-unique])
+  no_gnu_unique_supported=yes
+  PLUMED_CHECK_CXXFLAG([-fno-gnu-unique], [no_gnu_unique_supported=no])
+  PLUMED_REQUIRE_FEATURE([no-gnu-unique], [test "$no_gnu_unique_supported" = yes], [requires compiler support for -fno-gnu-unique])
 fi
 
 #### Compulsory libraries ####
@@ -700,16 +874,8 @@ fi
 blas_found=
 lapack_found=
 
-# external lapack can only work with external blas
-# thus, if external blas are disabled also external lapack should be disabled
-if test "$external_blas" = false && test "$external_lapack" = true ; then
-  AC_MSG_NOTICE([Internal blas can only be used with internal lapack])
-  AC_MSG_NOTICE([Will not search for external lapack])
-  external_lapack=false
-fi
-
 # first look for blas
-if test "$external_blas" = true ; then
+if test "$enable_external_blas" != no ; then
   AC_MSG_CHECKING([whether dgemv_ can be linked with no library])
   AC_LINK_IFELSE([AC_LANG_CALL([], [dgemv_])],[
     AC_MSG_RESULT([yes])
@@ -731,7 +897,13 @@ fi
 
 # if not found, then use internal lapack and blas
 if test -z "$blas_found" ; then
-AC_MSG_WARN([using internal lapack and blas; an optimized external library (e.g. OpenBLAS or MKL) is only faster with large matrices])
+  if test "$enable_external_blas" = yes ; then
+    AC_MSG_ERROR([--enable-external-blas=yes requires a usable external BLAS library. See config.log for probe details.])
+  fi
+  if test "$enable_external_lapack" = yes ; then
+    AC_MSG_ERROR([--enable-external-lapack=yes requires a usable external BLAS library as well as external LAPACK.])
+  fi
+  AC_MSG_NOTICE([Using bundled BLAS and LAPACK])
 fi
 
 # if found, also look for external lapack
@@ -739,7 +911,7 @@ if test -n "$blas_found" ; then
 
 AC_DEFINE([__PLUMED_HAS_EXTERNAL_BLAS])
 
-if test "$external_lapack" = true ; then
+if test "$enable_external_lapack" != no ; then
 # Then we look for lapack using same underscoring
 case "$blas_found" in
 (underscore) search_for=dsyevr_ ;;
@@ -750,7 +922,10 @@ fi
 
 # if not found, then use internal lapack with external blas
 if test -z "$lapack_found" ; then
-AC_MSG_WARN([using internal lapack; an optimized external library (e.g. OpenBLAS or MKL) is only faster with large matrices])
+  if test "$enable_external_lapack" = yes ; then
+    AC_MSG_ERROR([--enable-external-lapack=yes requires a usable external LAPACK library. See config.log for probe details.])
+  fi
+  AC_MSG_NOTICE([Using bundled LAPACK])
 else
 AC_DEFINE([__PLUMED_HAS_EXTERNAL_LAPACK])
 fi
@@ -832,47 +1007,38 @@ fi
 #### Optional libraries ####
 AC_MSG_NOTICE([Now we will check for optional headers and libraries])
 
-# this is special and is also attached to STATIC_LIBS
-# this flag should be used also when linking MD engines to allow plumed
-# to be loaded later
-AC_CHECK_LIB([dl],dlopen, [STATIC_LIBS="-ldl $STATIC_LIBS"] [LIBS="-ldl $LIBS"])
+# libdl may also need to be on the host engine's link line.
+if test "$libsearch" = true &&
+   { test "$dlopen" = true || test "$dladdr" = true || test "$rtld_default" = true; }; then
+  AC_CHECK_LIB([dl],dlsym, [STATIC_LIBS="-ldl $STATIC_LIBS"] [LIBS="-ldl $LIBS"])
+fi
 
-
-PLUMED_CHECK_PACKAGE([dlfcn.h],[dladdr],[__PLUMED_HAS_DLADDR])
+if test "$dladdr" = true; then
+  PLUMED_CHECK_PACKAGE([dlfcn.h],[dladdr],[__PLUMED_HAS_DLADDR], [], [quiet])
+fi
+PLUMED_REQUIRE_FEATURE([dladdr], [test "$__PLUMED_HAS_DLADDR" = yes], [requires a usable dladdr function])
 
 mpi_found=ko
 # optional libraries follow
-if test $mpi = true ; then
-  PLUMED_CHECK_PACKAGE([mpi.h],[MPI_Init],[__PLUMED_HAS_MPI])
+if test "$mpi" = true ; then
+  PLUMED_CHECK_PACKAGE([mpi.h],[MPI_Init],[__PLUMED_HAS_MPI], [], [quiet])
   if test "$__PLUMED_HAS_MPI" = yes; then
     mpi_found=ok
   fi
-else
-  mpi_found=ko
 fi
+PLUMED_REQUIRE_FEATURE([mpi], [test "$mpi_found" = ok], [requires usable native MPI headers and libraries])
 
-# Native MPI and the internal thread-MPI provider are mutually exclusive.
-# Unless explicitly disabled, thread-MPI fills in when native MPI is unavailable.
-if test "$mpi_found" = ok; then
-  if test "$thread_mpi_request" = yes; then
-    AC_MSG_ERROR([--enable-thread-mpi conflicts with an available native MPI implementation])
-  fi
-  thread_mpi_found=ko
-else
-  if test "$thread_mpi_request" = no; then
-    thread_mpi_found=ko
-  else
-    thread_mpi_found=ok
-  fi
-fi
-
-if test "$thread_mpi_found" = ok; then
+# An explicit thread-MPI request has already turned off the native MPI probe.
+thread_mpi_found=no
+if test "$mpi_found" != ok && test "$enable_thread_mpi" != no; then
   # OpenMP may be disabled, and older libc implementations require a separate
   # pthread library for the embedded runtime even when C++ links successfully.
-  PLUMED_SEARCH_LIBS([pthread_create],[pthread],[],
-    [AC_MSG_ERROR([internal thread-MPI requires POSIX threads; use --disable-thread-mpi to omit it])])
-  AC_DEFINE([__PLUMED_HAS_THREAD_MPI])
+  PLUMED_SEARCH_LIBS([pthread_create],[pthread],[thread_mpi_found=yes])
+  if test "$thread_mpi_found" = yes; then
+    AC_DEFINE([__PLUMED_HAS_THREAD_MPI])
+  fi
 fi
+PLUMED_REQUIRE_FEATURE([thread-mpi], [test "$thread_mpi_found" = yes], [requires POSIX threads])
 # The provider frontend also supplies runtime-selected serial fallbacks.
 # Compiling it does not select or initialize an MPI implementation.
 AC_DEFINE([__PLUMED_MPIWRAP])
@@ -900,6 +1066,7 @@ this_is_not_x86_x64_or_aarch64
 fi
 
 if test $asmjit = true && test $asmjit_arch_supported = false ; then
+  PLUMED_REQUIRE_FEATURE([asmjit], [false], [requires an x86 or AArch64 architecture])
   AC_MSG_WARN([asmjit does not support this architecture, it will be disabled])
   asmjit=false
 fi
@@ -921,13 +1088,14 @@ if test $asmjit = true ; then
     AC_MSG_NOTICE([Enabling embedded asmjit])
     AC_DEFINE([__PLUMED_HAS_ASMJIT])
   else
+    PLUMED_REQUIRE_FEATURE([asmjit], [false], [requires usable clock and shared-memory functions])
     AC_MSG_WARN([cannot link required clock or shared-memory functions on this Linux, asmjit will not be enabled])
   fi
 fi
 
-# the gemmi CIF parser (header only) is in src/gemmi; with --enable-system-gemmi
-# the one installed in the system is used instead (put its include directory in CPPFLAGS)
-if test $system_gemmi = true ; then
+# Prefer compatible system headers when available (see CPPFLAGS).
+# The header-only fallback lives in src/gemmi.
+if test "$enable_external_gemmi" != no ; then
   AC_MSG_CHECKING([whether the gemmi CIF parser installed in the system can be used])
   AC_COMPILE_IFELSE([AC_LANG_PROGRAM([
 #include <gemmi/cif.hpp>
@@ -939,12 +1107,15 @@ template<typename Rule> struct plumed_test_action : tao::pegtl::nothing<Rule> {}
   [AC_MSG_RESULT([yes]);
   AC_DEFINE([__PLUMED_HAS_SYSTEM_GEMMI])],
   [AC_MSG_RESULT([no]);
-  AC_MSG_WARN([cannot use the gemmi CIF parser installed in the system, the copy in src/gemmi will be used])])
+  if test "$enable_external_gemmi" = yes; then
+    AC_MSG_ERROR([--enable-external-gemmi=yes requires compatible external Gemmi headers. See config.log for probe details.])
+  fi])
 fi
 
 if test $dlopen = true ; then
-  PLUMED_CHECK_PACKAGE([dlfcn.h],[dlopen],[__PLUMED_HAS_DLOPEN])
+  PLUMED_CHECK_PACKAGE([dlfcn.h],[dlopen],[__PLUMED_HAS_DLOPEN], [], [quiet])
 fi
+PLUMED_REQUIRE_FEATURE([dlopen], [test "$__PLUMED_HAS_DLOPEN" = yes], [requires a usable dlopen function])
 
 if test $rtld_default = true ; then
   PLUMED_CHECK_CXX_PACKAGE([RTLD_DEFAULT],[
@@ -955,8 +1126,9 @@ main ()
   void* f=dlsym(RTLD_DEFAULT,"path");
   return 0;
 }
-  ], [__PLUMED_HAS_RTLD_DEFAULT])
+  ], [__PLUMED_HAS_RTLD_DEFAULT], [], [], [quiet])
 fi
+PLUMED_REQUIRE_FEATURE([rtld_default], [test "$__PLUMED_HAS_RTLD_DEFAULT" = yes], [requires usable RTLD_DEFAULT symbol lookup])
 
 if test $subprocess = true ; then
   PLUMED_CHECK_CXX_PACKAGE([subprocess],[
@@ -1001,16 +1173,35 @@ main ()
   return 0;
 }
 
-  ], [__PLUMED_HAS_SUBPROCESS])
+  ], [__PLUMED_HAS_SUBPROCESS], [], [], [quiet])
 fi
+PLUMED_REQUIRE_FEATURE([subprocess], [test "$__PLUMED_HAS_SUBPROCESS" = yes], [requires usable POSIX subprocess APIs])
 
 if test $execinfo = true ; then
-  PLUMED_CHECK_PACKAGE([execinfo.h],[backtrace],[__PLUMED_HAS_EXECINFO])
+  PLUMED_CHECK_PACKAGE([execinfo.h],[backtrace],[__PLUMED_HAS_EXECINFO], [], [quiet])
 fi
-if test $zlib = true ; then
-  PLUMED_CHECK_PACKAGE([zlib.h],[gzopen],[__PLUMED_HAS_ZLIB],[z])
+PLUMED_REQUIRE_FEATURE([execinfo], [test "$__PLUMED_HAS_EXECINFO" = yes], [requires a usable backtrace function and execinfo.h])
+if test "$enable_zlib" != no ; then
+  PLUMED_CHECK_PACKAGE([zlib.h],[gzopen],[__PLUMED_HAS_ZLIB],[z],[quiet])
 fi
+PLUMED_REQUIRE_LIBRARY([zlib],[ZLIB],[zlib])
 
+# Ask for library probes only when selected modules need them. Explicit feature
+# switches take precedence over the automatic probe request.
+modules_requirements=$(src/maketools/module-selection src --overrides "$PLUMED_MODULE_ENABLED" "$PLUMED_MODULE_DISABLED" requirements) ||
+  AC_MSG_ERROR([cannot read module requirements])
+module_needs_feature() {
+  printf '%s\n' "$modules_requirements" | awk -v capability="$[]1" '
+    { for (i=2; i<=NF; i++) if ($[]i == capability) found=1 }
+    END { exit !found }'
+}
+PLUMED_SELECT_LIBRARY_PROBE([fftw],[FFTW])
+PLUMED_SELECT_LIBRARY_PROBE([boost_serialization],[BOOST_SERIALIZATION])
+PLUMED_SELECT_LIBRARY_PROBE([libtorch],[LIBTORCH])
+PLUMED_SELECT_LIBRARY_PROBE([libmetatomic],[LIBMETATOMIC])
+PLUMED_SELECT_LIBRARY_PROBE([libitensor],[LIBITENSOR])
+
+feature_saved_LIBS="$LIBS"
 if test $boost_serialization = true ; then
   PLUMED_CHECK_CXX_PACKAGE([boost serialization],[
 #include <fstream>
@@ -1020,12 +1211,23 @@ int main() {
     boost::archive::text_oarchive oa(ofs);
     return 0;
 }
-  ], [__PLUMED_HAS_BOOST_SERIALIZATION],[boost_serialization boost_serialization-mt])
+  ], [__PLUMED_HAS_BOOST_SERIALIZATION],[boost_serialization boost_serialization-mt], [], [quiet])
 # notice: macports install libraries with -mt suffix
 fi
 
+boost_added_LIBS=
+if test "$LIBS" != "$feature_saved_LIBS"; then
+  boost_added_LIBS=${LIBS%" $feature_saved_LIBS"}
+fi
+
+feature_saved_LIBS="$LIBS"
 if test $fftw = true ; then
-  PLUMED_CHECK_PACKAGE([fftw3.h],[fftw_execute],[__PLUMED_HAS_FFTW],[fftw3])
+  PLUMED_CHECK_PACKAGE([fftw3.h],[fftw_execute],[__PLUMED_HAS_FFTW],[fftw3],[quiet])
+fi
+
+fftw_added_LIBS=
+if test "$LIBS" != "$feature_saved_LIBS"; then
+  fftw_added_LIBS=${LIBS%" $feature_saved_LIBS"}
 fi
 
 # python executable: if PYTHON_BUILD_FOUND is on will store the python executable
@@ -1033,20 +1235,20 @@ AC_SUBST(PYTHON_BIN)
 # set if PYTHON_BIN has build in its environment
 AC_SUBST(PYTHON_BUILD_FOUND)
 
-# the Python requested for the modules with toolchain python (it can be cleared below)
-python_embed_bin="$PYTHON_BIN"
-
 # if PYTHON_BIN is defined, it is expected to be the full path to python
-# Otherwise, search from a list of names (only when the python interface is
-# enabled, so that --disable-python does not look for python at all):
-if test "$python" = true && test -z "$PYTHON_BIN" ; then
+# A single interpreter can serve the Python interface and embedded Python.
+if test "$python" = true && test -z "$PYTHON_BIN" &&
+   { test "$enable_python" = yes || test "$python_wrapper" = true || module_needs_feature PYTHON_EMBED; }; then
     AC_CHECK_PROGS([PYTHON_BIN],[python3])
 fi
-if test -n "$PYTHON_BIN" ; then
-    AC_MSG_NOTICE([Python executable is $PYTHON_BIN])
-  if test $python = true  ; then
-    AC_MSG_CHECKING([python wrapper: support for required python modules (python3, setuptools, build)])
-    testimport="
+PLUMED_REQUIRE_FEATURE([python], [test -n "$PYTHON_BIN" && "$PYTHON_BIN" -c 'import sys; sys.exit(sys.version_info.major != 3)' >&AS_MESSAGE_LOG_FD 2>&1], [requires a usable Python 3 interpreter])
+# Save the interpreter before the wrapper's separate dependencies are checked.
+python_embed_bin="$PYTHON_BIN"
+PYTHON_BUILD_FOUND=
+if test "$python" = true && test "$python_wrapper" = true && test -n "$PYTHON_BIN" ; then
+  AC_MSG_NOTICE([Python executable is $PYTHON_BIN])
+  AC_MSG_CHECKING([python wrapper: support for required python modules (python3, setuptools, build)])
+  testimport="
 from setuptools import setup
 from setuptools import Extension
 import build
@@ -1054,18 +1256,16 @@ import sys
 if sys.version_info < (3,):
     raise ImportError('PLUMED>= 2.6 only supports Python 3')
 "
-    if echo "$testimport" | "$PYTHON_BIN" 1>/dev/null 2>/dev/null;  then
-       AC_MSG_RESULT([yes])
-       AC_DEFINE([__PLUMED_HAS_PYTHON])
-       PYTHON_BUILD_FOUND=yes
-    else
-       AC_MSG_RESULT([no])
-       AC_MSG_WARN([cannot enable python interface])
-    fi
+  if echo "$testimport" | "$PYTHON_BIN" 1>/dev/null 2>/dev/null;  then
+     AC_MSG_RESULT([yes])
+     AC_DEFINE([__PLUMED_HAS_PYTHON])
+     PYTHON_BUILD_FOUND=yes
   else
-    AC_MSG_WARN([cannot enable python interface])
+     AC_MSG_RESULT([no])
+     AC_MSG_WARN([cannot build the Python wrapper without setuptools and build])
   fi
 fi
+PLUMED_REQUIRE_FEATURE([python-wrapper], [test "$PYTHON_BUILD_FOUND" = yes], [requires Python 3 with setuptools and build])
 
 if test "${PYTHON_BUILD_FOUND}" != yes; then
   #this deactivate python bin if no package was found
@@ -1099,65 +1299,60 @@ AC_DEFUN([KENREF_CHECK_LIBS], [
   KENREF_INCLUDE=""
   kenref_flavor=""
 
-  AC_MSG_CHECKING([for kenref_core >= $KENREF_MIN_VERSION with external Eigen3])
-  if pkg-config --exists "kenref_core >= $KENREF_MIN_VERSION" 2>/dev/null \
-     && pkg-config --exists eigen3 2>/dev/null ; then
-    # kenref_core.pc already `Requires: eigen3`, so --cflags carries the eigen3 -I exactly once.
-    # Do NOT append eigen3's own --cflags as well, or the include lands twice.
-    KENREF_INCLUDE=`pkg-config --cflags kenref_core`
-    KENREF_LIBS=`PKG_CONFIG_ALLOW_SYSTEM_LIBS=1 pkg-config --libs kenref_core`
-    have_kenref=yes
-    kenref_flavor="kenref_core + external eigen3"
-    AC_MSG_RESULT([yes])
-  else
-    AC_MSG_RESULT([no])
-    AC_MSG_CHECKING([for self-contained kenref_and_eigen3 >= $KENREF_MIN_VERSION])
-    if pkg-config --exists "kenref_and_eigen3 >= $KENREF_MIN_VERSION" 2>/dev/null ; then
-      KENREF_INCLUDE=`pkg-config --cflags kenref_and_eigen3`
-      KENREF_LIBS=`PKG_CONFIG_ALLOW_SYSTEM_LIBS=1 pkg-config --libs kenref_and_eigen3`
-      have_kenref=yes
-      kenref_flavor="kenref_and_eigen3 (self-contained)"
-      AC_MSG_RESULT([yes])
-    else
-      AC_MSG_RESULT([no])
+  for kenref_pair in kenref_core:kenref_plumed kenref_and_eigen3:kenref_plumed_and_eigen3; do
+    kenref_core_pc=${kenref_pair%:*}
+    kenref_plumed_pc=${kenref_pair#*:}
+    if ! pkg-config --exists "$kenref_core_pc >= $KENREF_MIN_VERSION" "$kenref_plumed_pc" 2>/dev/null; then
+      continue
     fi
-  fi
+    KENREF_INCLUDE=$(pkg-config --cflags "$kenref_core_pc")
+    KENREF_PLUMED_INCLUDE=$(pkg-config --cflags "$kenref_plumed_pc")
+    KENREF_LIBS=$(PKG_CONFIG_ALLOW_SYSTEM_LIBS=1 pkg-config --libs "$kenref_core_pc")
+    kenref_save_CPPFLAGS="$CPPFLAGS"
+    kenref_save_LIBS="$LIBS"
+    CPPFLAGS="$CPPFLAGS -I$srcdir/src -DKENREF_DOUBLE $KENREF_PLUMED_INCLUDE $KENREF_INCLUDE"
+    LIBS="$KENREF_LIBS $LIBS"
+    AC_MSG_CHECKING([whether $kenref_core_pc links with the exported PLUMED interface])
+    # The exported interface includes PLUMED classes whose implementations
+    # are not linked until make. Check its headers separately from the core link.
+    AC_COMPILE_IFELSE([AC_LANG_SOURCE([[
+#include "KEnRefBias.h"
+#if !__has_include("KEnRefBias_setup.cpp")
+#error missing KEnRef PLUMED interface source
+#endif
+    ]])], [kenref_interface=yes], [kenref_interface=no])
+    have_kenref=no
+    if test "$kenref_interface" = yes; then
+      AC_LINK_IFELSE([AC_LANG_SOURCE([[
+#include "core/ModelRegistry.h"
+int main() { ::kenref::bootstrapModels(); }
+      ]])], [have_kenref=yes], [have_kenref=no])
+    fi
+    AC_MSG_RESULT([$have_kenref])
+    CPPFLAGS="$kenref_save_CPPFLAGS"
+    LIBS="$kenref_save_LIBS"
+    if test "$have_kenref" = yes; then
+      kenref_flavor="$kenref_core_pc + $kenref_plumed_pc"
+      break
+    fi
+    KENREF_INCLUDE=""
+    KENREF_PLUMED_INCLUDE=""
+    KENREF_LIBS=""
+  done
 
   if test "$have_kenref" = yes ; then
     AC_MSG_NOTICE([KEnRef: using $kenref_flavor])
     LIBS="$KENREF_LIBS $LIBS"
     HAVE_KENREF=yes
-    # The rpath that --enable-rpath records below is "$libdir:$LIBRARY_PATH", not the -L dirs of LIBS.
-    # A KEnRef that configure built in kenref-deps/, or one found only through PKG_CONFIG_PATH, has its
-    # libdir in LIBS but not on LIBRARY_PATH, so libplumedKernel.so got no RUNPATH to it and linking the
-    # plumed executable failed with "libkenref_core.so.2 ... not found". Add those dirs to LIBRARY_PATH.
-    for kn_flag in $KENREF_LIBS ; do
-      case "$kn_flag" in
-      (-L*)
-        kn_dir=`echo "$kn_flag" | sed 's/^-L//'`
-        case ":$LIBRARY_PATH:" in
-        (*":$kn_dir:"*) ;;
-        (*) LIBRARY_PATH="$kn_dir${LIBRARY_PATH:+:$LIBRARY_PATH}" ;;
-        esac
-      ;;
-      esac
-    done
-    export LIBRARY_PATH
+
   fi
   AC_SUBST([HAVE_KENREF])
   AC_SUBST([KENREF_LIBS])
   AC_SUBST([KENREF_INCLUDE])
 ])dnl
 
-# ==============================================================================
-# KEnRef gating (Amr Alhossary) — CONVERGENCE.
-# --enable-kenref and --enable-modules=+kenref are two entry points to the SAME
-# pathway: passing EITHER one enables the whole KEnRef feature (the `kenref`
-# module is compiled AND the KEnRef core library is located & linked); passing
-# NEITHER disables it entirely (no dependency, module not built). Because the
-# module overrides are stored in Makefile.conf; both entry points converge to
-# the same configured module and library selection.
-# ==============================================================================
+# Automatic selection requires an installed library. Only --enable-kenref
+# permits fetching and building it.
 KENREF_MIN_VERSION=2.0.0          # floor that catches a stale/mismatched kenref_core (keep in lockstep
                                   # with KEnRef's CMake project(VERSION); v2.0.0 = model-abstraction restructure)
 
@@ -1174,27 +1369,12 @@ case " $(echo "$kenref_modules" | tr '\n' ' ') " in
   (*" kenref "*) kenref_module_on=yes ;;
 esac
 
-# Is the LIBRARY required, or merely welcome?
-#
-#   --enable-kenref              the user asked for KEnRef by name -> not finding it is an ERROR, and
-#                                configure may fetch and build it.
-#   --enable-modules=all (or +kenref) alone
-#                                the user asked to build every module they can. KEnRef is an external
-#                                dependency they never mentioned, so a missing library must NOT fail the
-#                                build and must NEVER trigger a download: skip the module and carry on.
-#                                This is what lets `--enable-modules=all` keep working on a machine that
-#                                has never heard of KEnRef -- which is exactly what PLUMED's own CI does.
+# Only this option permits fetching. Broad selection skips unavailable KEnRef.
 kenref_required=no
-test "$kenref" = true && kenref_required=yes
+test "$enable_kenref" = yes && kenref_required=yes
 
-# "KEnRef wanted" iff EITHER switch is set (the library flag OR the module flag).
-if test "$kenref" = true || test "$kenref_module_on" = yes ; then
-  # (a) make sure the module gets compiled — covers `--enable-kenref` given without +kenref (idempotent).
-  if test "$kenref_module_on" = no ; then
-    AC_MSG_NOTICE([KEnRef: --enable-kenref implies the 'kenref' module -> enabling it])
-    plumed_module_enable kenref
-  fi
-  # (b) FIND OR FETCH+BUILD the core library, so `--enable-kenref` ALONE is self-sufficient (no build.sh
+if test "$kenref_module_on" = yes ; then
+  # FIND OR FETCH+BUILD the core library, so `--enable-kenref` ALONE is self-sufficient (no build.sh
   #     needed). A plain pkg-config pre-check (NOT PKG_CHECK_MODULES, to dodge autoconf's result caching):
   #     if kenref_core is not already installed, clone the KEnRef repo and DELEGATE the build to its OWN
   #     build manager (CMake — core lib + the exported plumedinterface source the module compiles in-tree)
@@ -1205,8 +1385,10 @@ if test "$kenref" = true || test "$kenref_module_on" = yes ; then
      || pkg-config --exists "kenref_and_eigen3 >= $KENREF_MIN_VERSION" 2>/dev/null ; then
     AC_MSG_NOTICE([KEnRef: found an installed kenref_core >= $KENREF_MIN_VERSION via pkg-config])
   elif test "$kenref_required" = no ; then
-    # Enabled only by --enable-modules=all/+kenref, and no library present. Do not download anything and
-    # do not fail: switch the module back off and continue, as an unavailable optional dependency should.
+    case "$modules_requested" in
+      (*" kenref "*) AC_MSG_ERROR([kenref was requested but kenref_core was not found; install it or use --enable-kenref to allow fetching]) ;;
+    esac
+    # Broad selection uses only locally available dependencies.
     AC_MSG_NOTICE([KEnRef: kenref_core not found and --enable-kenref was not given -> skipping the kenref module])
     plumed_module_disable kenref
     kenref_skipped=yes
@@ -1256,12 +1438,28 @@ fi
 
 # Everything below wires the library in. It is skipped when the module was switched off just above
 # because it was only implied by --enable-modules and no library is present.
-if test "$kenref_skipped" != yes && ( test "$kenref" = true || test "$kenref_module_on" = yes ) ; then
+if test "$kenref_skipped" != yes && test "$kenref_module_on" = yes ; then
 
-  # authoritative check (finds it whether pre-installed or just built) + CFLAGS/LIBS wiring:
+  # Broad selection also needs the exported interface before adding link flags.
+  if test "$kenref_required" = no && ! pkg-config --exists kenref_plumed 2>/dev/null &&
+     ! pkg-config --exists kenref_plumed_and_eigen3 2>/dev/null; then
+    case "$modules_requested" in
+      (*" kenref "*) AC_MSG_ERROR([kenref was requested but its PLUMED interface was not found; check PKG_CONFIG_PATH]) ;;
+    esac
+    AC_MSG_NOTICE([KEnRef: PLUMED interface not found -> skipping the kenref module])
+    plumed_module_disable kenref
+    kenref_skipped=yes
+  fi
+fi
+
+if test "$kenref_skipped" != yes && test "$kenref_module_on" = yes ; then
+  # The same link probe handles installed and explicitly fetched libraries.
   KENREF_CHECK_LIBS
   if test "$HAVE_KENREF" != yes ; then
     if test "$kenref_required" = no ; then
+      case "$modules_requested" in
+        (*" kenref "*) AC_MSG_ERROR([kenref was requested but the installed kenref_core is unusable; see config.log]) ;;
+      esac
       AC_MSG_NOTICE([KEnRef: kenref_core unusable and --enable-kenref was not given -> skipping the kenref module])
       plumed_module_disable kenref
       kenref_skipped=yes
@@ -1277,62 +1475,27 @@ if test "$kenref_skipped" != yes && test "$HAVE_KENREF" = yes ; then
   # without the library still compiles (the guarded translation units simply produce nothing).
   AC_DEFINE([__PLUMED_HAS_KENREF],[1],[Define to 1 if you have the KEnRef library])
 
-  # Resolve the module's COMPILE includes ONCE, here, while PKG_CONFIG_PATH is set, and bake them into
-  # Makefile.conf (KENREF_PLUMED_INCLUDE -> src/kenref/Makefile's KENREF_PLUMED_CPPFLAGS). This mirrors how the
-  # LINK flags already flow (configure -> LIBS -> DYNAMIC_LIBS): the module never calls pkg-config at make
-  # time, so a later `sudo make install` (which re-parses src/kenref/Makefile as root with PKG_CONFIG_PATH
-  # stripped) still gets the flags configure captured. kenref_plumed.pc exposes -I core -I plumedinterface
-  # -I src (+ eigen3) -- the Option-A source paths kenref_core.pc lacks.
-  # Mirror the two library flavours: kenref_plumed `Requires: eigen3`, so when eigen3.pc is absent the
-  # LIBRARY check above can still succeed via kenref_and_eigen3 while this one fails. kenref_plumed_and_eigen3
-  # is the self-contained counterpart (embedded Eigen, no Requires:), so the two halves stay in step.
-  kenref_plumed_pc=""
-  if pkg-config --exists kenref_plumed 2>/dev/null ; then
-    kenref_plumed_pc=kenref_plumed
-  elif pkg-config --exists kenref_plumed_and_eigen3 2>/dev/null ; then
-    kenref_plumed_pc=kenref_plumed_and_eigen3
-  fi
-  if test -z "$kenref_plumed_pc" ; then
-    # Report what pkg-config itself says rather than guessing a cause. `--cflags` alone cannot tell the
-    # two apart: it returns empty both when the .pc is missing and when the .pc is present but one of its
-    # `Requires:` cannot be resolved -- and the old message blamed the export for both.
-    kenref_pc_err=`pkg-config --print-errors --exists kenref_plumed 2>&1`
-    AC_MSG_ERROR([KEnRef: kenref_core was found, but the module's plumedinterface include paths are not
-  available -- neither kenref_plumed.pc nor its self-contained counterpart kenref_plumed_and_eigen3.pc
-  could be used. pkg-config reports:
-      $kenref_pc_err
-  Two things cause this. Either the KEnRef install was not built with -DKENREF_EXPORT_PLUMEDINTERFACE=ON
-  (so no such .pc exists -- rebuild it, and put its prefix on PKG_CONFIG_PATH), or the .pc is there but a
-  dependency of it is not: kenref_plumed.pc has `Requires: eigen3`, so a missing eigen3.pc fails it even
-  though the library check above may have succeeded through the self-contained kenref_and_eigen3 flavour.
-  In that case add eigen3.pc to PKG_CONFIG_PATH, or install a KEnRef that also ships
-  kenref_plumed_and_eigen3.pc (Eigen embedded, no Requires:).])
-  fi
-  KENREF_PLUMED_INCLUDE=`pkg-config --cflags $kenref_plumed_pc`
-  AC_SUBST([KENREF_PLUMED_INCLUDE])
-  AC_MSG_NOTICE([KEnRef: module compile includes from $kenref_plumed_pc baked into Makefile.conf: $KENREF_PLUMED_INCLUDE])
+  AC_MSG_NOTICE([KEnRef: module compile includes from $kenref_plumed_pc: $KENREF_PLUMED_INCLUDE])
 else
   # Either neither switch was given, or the module was implied by --enable-modules and the library turned
   # out to be absent. In both cases: no dependency, no module.
   if test "$kenref_skipped" = yes ; then
     AC_MSG_NOTICE([KEnRef: module skipped (library not available and not explicitly requested).])
   else
-    AC_MSG_NOTICE([KEnRef: disabled (neither --enable-kenref nor --enable-modules=+kenref) -> module not built.])
+    AC_MSG_NOTICE([KEnRef: module excluded from this configuration.])
   fi
   AC_SUBST([HAVE_KENREF],[no])
   have_kenref=no
 fi
 
 # libmetatomic requires libtorch
-if test $libmetatomic = true ; then
+if test $libmetatomic = true && test "$enable_libtorch" != no ; then
   libtorch=true;
 fi
 
 #added by luigibonati
+feature_saved_LIBS="$LIBS"
 if test $libtorch = true ; then
-  # disable as-needed in linking libraries (both static and shared)
-  PLUMED_CHECK_LDFLAGS([-Wl,--no-as-needed])
-
   # CUDA and CPU libtorch libs have different libraries
   # first test CUDA program
   PLUMED_CHECK_CXX_PACKAGE([libtorch_cuda],[
@@ -1347,7 +1510,7 @@ if test $libtorch = true ; then
       tensor.to(device);
       return 0;
     }
-  ], [__PLUMED_HAS_LIBTORCH], [ torch_cpu c10 c10_cuda torch_cuda ], [true])
+  ], [__PLUMED_HAS_LIBTORCH], [ torch_cpu c10 c10_cuda torch_cuda ], [true], [quiet])
 
   # if not found test CPU version
   if test "$__PLUMED_HAS_LIBTORCH" = no; then
@@ -1360,11 +1523,17 @@ if test $libtorch = true ; then
 
       return 0;
     }
-  ], [__PLUMED_HAS_LIBTORCH], [ torch_cpu c10 ], [true])
+  ], [__PLUMED_HAS_LIBTORCH], [ torch_cpu c10 ], [true], [quiet])
   fi
 fi
 
-if test $libmetatomic = true ; then
+torch_added_LIBS=
+if test "$LIBS" != "$feature_saved_LIBS"; then
+  torch_added_LIBS=${LIBS%" $feature_saved_LIBS"}
+fi
+
+feature_saved_LIBS="$LIBS"
+if test $libmetatomic = true && test "$__PLUMED_HAS_LIBTORCH" = yes ; then
   # find metatomic & related libraries
   PLUMED_CHECK_CXX_PACKAGE([libmetatomic],[
     // torch header creates a lot a pedantic warnings, which we can't do anything about
@@ -1394,15 +1563,16 @@ if test $libmetatomic = true ; then
       mts_version();
       return 0;
     }
-  ], [__PLUMED_HAS_LIBMETATOMIC], [metatomic_torch metatensor_torch metatensor], [true])
+  ], [__PLUMED_HAS_LIBMETATOMIC], [metatomic_torch metatensor_torch metatensor], [true], [quiet])
 fi
 
-# libitensor requires libhdf5
-if test $libitensor = true ; then
-  libhdf5=true;
+metatomic_added_LIBS=
+if test "$LIBS" != "$feature_saved_LIBS"; then
+  metatomic_added_LIBS=${LIBS%" $feature_saved_LIBS"}
 fi
 
-if test $libhdf5 = true ; then
+feature_saved_LIBS="$LIBS"
+if test "$enable_libhdf5" != no ; then
   # distributions may install hdf5.h in a subdirectory (e.g. Debian/Ubuntu: /usr/include/hdf5/serial):
   # if it is not found as it is, the flags given by pkg-config are used
   AC_MSG_CHECKING([whether hdf5.h needs the flags of pkg-config])
@@ -1426,10 +1596,16 @@ int main() { return 0; }
       H5get_libversion(&majnum, &minnum, &relnum);
       return 0;
     }
-  ], [__PLUMED_HAS_LIBHDF5], [ hdf5_hl hdf5 ], [true])
+  ], [__PLUMED_HAS_LIBHDF5], [ hdf5_hl hdf5 ], [true], [quiet])
 fi
+PLUMED_REQUIRE_LIBRARY([libhdf5],[LIBHDF5],[HDF5])
+HDF5_LIBS=
+if test "$LIBS" != "$feature_saved_LIBS"; then
+  HDF5_LIBS=${LIBS%" $feature_saved_LIBS"}
+fi
+AC_SUBST([HDF5_LIBS])
 
-if test $libchemfiles = true ; then
+if test "$enable_libchemfiles" != no ; then
   PLUMED_CHECK_CXX_PACKAGE([libchemfiles],[
     #include <chemfiles.hpp>
     #if CHEMFILES_VERSION_MAJOR == 0 && CHEMFILES_VERSION_MINOR < 10
@@ -1439,10 +1615,12 @@ if test $libchemfiles = true ; then
       chemfiles::Frame frame;
       return static_cast<int>(frame.size());
     }
-  ], [__PLUMED_HAS_LIBCHEMFILES], [chemfiles])
+  ], [__PLUMED_HAS_LIBCHEMFILES], [chemfiles], [], [quiet])
 fi
+PLUMED_REQUIRE_LIBRARY([libchemfiles],[LIBCHEMFILES],[Chemfiles 0.10 or later])
 
-if test $libitensor = true ; then
+feature_saved_LIBS="$LIBS"
+if test $libitensor = true && test "$__PLUMED_HAS_LIBHDF5" = yes ; then
   # NOTE: ITensor headers use C++20 'requires' expressions. -fconcepts enables them on
   # GCC without forcing -std=c++20 globally. When PLUMED upgrades to -std=c++20
   # everywhere, this PLUMED_CHECK_CXXFLAG call can be removed.
@@ -1458,12 +1636,21 @@ if test $libitensor = true ; then
       auto T = itensor::ITensor(i,j);
       return 0;
     }
-  ], [__PLUMED_HAS_LIBITENSOR], [ itensor openblas ], [true])
+  ], [__PLUMED_HAS_LIBITENSOR], [ itensor openblas ], [true], [quiet])
   CXXFLAGS="$save_CXXFLAGS"
-  if test "$__PLUMED_HAS_LIBITENSOR" = yes ; then
-    PLUMED_CHECK_CXXFLAG([-fconcepts])
-  fi
 fi
+
+ITENSOR_LIBS=
+if test "$LIBS" != "$feature_saved_LIBS"; then
+  ITENSOR_LIBS=${LIBS%" $feature_saved_LIBS"}
+fi
+AC_SUBST([ITENSOR_LIBS])
+
+PLUMED_REQUIRE_LIBRARY([boost_serialization],[BOOST_SERIALIZATION],[Boost Serialization])
+PLUMED_REQUIRE_LIBRARY([fftw],[FFTW],[FFTW])
+PLUMED_REQUIRE_LIBRARY([libtorch],[LIBTORCH],[LibTorch])
+PLUMED_REQUIRE_LIBRARY([libmetatomic],[LIBMETATOMIC],[LibMetatomic and LibTorch])
+PLUMED_REQUIRE_LIBRARY([libitensor],[LIBITENSOR],[ITensor and HDF5])
 
 # in non-debug mode, add -DNDEBUG
 if test "$debug" = false ; then
@@ -1485,6 +1672,132 @@ fi
 # I leave it by default, since it seems harmless
 AC_DEFINE([_REENTRANT])
 
+# Apply embedding flags only after the selected interpreter passes the link probe.
+plumed_check_python_embed() {
+  if test -z "$python_embed_bin" || ! command -v "$python_embed_bin" >/dev/null 2>&1; then
+    python_embed_reason="Python interpreter not found (set PYTHON_BIN)"
+    return 1
+  fi
+  case "$(uname)" in
+  (Darwin) python_embed_soext=dylib ;;
+  (*) python_embed_soext=so ;;
+  esac
+  if ! python_embed_settings=$("$python_embed_bin" "$srcdir/extensions/python_embed.py" "$python_embed_bin" "$python_embed_soext" 2>conftest_python.err) ; then
+    python_embed_reason=$(cat conftest_python.err)
+    rm -f conftest_python.err
+    return 1
+  fi
+  rm -f conftest_python.err
+  python_embed_version=$(echo "$python_embed_settings" | sed -n 1p)
+  python_embed_cppflags=$(echo "$python_embed_settings" | sed -n 2p)
+  python_embed_libs=$(echo "$python_embed_settings" | sed -n 3p)
+  cat > conftest_python.cpp <<_PLUMED_PYTHON_EOF
+#include <pybind11/embed.h>
+int main() {
+  pybind11::scoped_interpreter interpreter;
+  return 0;
+}
+_PLUMED_PYTHON_EOF
+  python_embed_ok=no
+  if eval "$CXX $CXXFLAGS $CPPFLAGS $python_embed_cppflags conftest_python.cpp -o conftest_python$EXEEXT $LDFLAGS $python_embed_libs $LIBS" >conftest_python.log 2>&1 ; then
+    python_embed_ok=yes
+  fi
+  if test "$python_embed_ok" = no ; then
+    cat conftest_python.log >&AS_MESSAGE_LOG_FD
+    rm -f conftest_python*
+    python_embed_reason="cannot compile and link a program embedding Python $python_embed_version (see config.log)"
+    return 1
+  fi
+  rm -f conftest_python*
+  return 0
+}
+
+PYTHON_EMBED_CPPFLAGS=
+if module_needs_feature PYTHON_EMBED; then
+  AC_MSG_CHECKING([for a usable Python embedding toolchain])
+  python_embed_reason="Python support is disabled"
+  if test "$python" = true && plumed_check_python_embed; then
+    AC_MSG_RESULT([Python $python_embed_version ($python_embed_bin)])
+    PYTHON_EMBED_CPPFLAGS=$python_embed_cppflags
+    AC_DEFINE([__PLUMED_HAS_PYTHON_EMBED],[1],[Define to 1 if the kernel embeds Python])
+  else
+    AC_MSG_RESULT([no])
+    AC_MSG_NOTICE([Python embedding unavailable: $python_embed_reason])
+  fi
+fi
+AC_SUBST(PYTHON_EMBED_CPPFLAGS)
+
+# Remove unavailable candidates before routing modules to build targets. Walk the
+# hard dependencies for each root so missing capabilities propagate through USE.
+modules_unavailable=$(
+  printf '%s\n' "$modules_requirements" | while read -r modules_name modules_features; do
+    for modules_feature in $modules_features; do
+      if ! grep "^#define __PLUMED_HAS_${modules_feature} 1$" confdefs.h >/dev/null; then
+        printf '%s:%s ' "$modules_name" "$modules_feature"
+        break
+      fi
+    done
+  done
+)
+plumed_skip_unavailable_modules
+modules_unavailable=
+
+# Test shared-library support before deciding which modules can be extensions.
+bsymbolic_supported=no
+if test "$shared" = true ; then
+  case `(uname)` in
+  (Darwin)
+    AC_MSG_NOTICE([*** Special settings for dynamic libraries on OSX ***])
+    AC_MSG_NOTICE([Dynamic library extension is 'dylib'])
+    AC_MSG_NOTICE([LDSHARED needs special flags])
+    SOEXT=dylib
+    LDSHARED="$LDSHARED -dynamiclib -Wl,-headerpad_max_install_names"
+  ;;
+  (Linux)
+    AC_MSG_NOTICE([*** Special settings for dynamic libraries on Linux ***])
+    AC_MSG_NOTICE([Dynamic library extension is 'so'])
+    AC_MSG_NOTICE([LDSHARED and LDFLAGS need special flags])
+    SOEXT=so
+    LDSHARED="$LDSHARED -shared"
+    PLUMED_CHECK_LDFLAGS([-rdynamic])
+    if test "$bsymbolic" = true ; then
+      bsymbolic_supported=yes
+      PLUMED_CHECK_LDFLAGS([-Wl,-Bsymbolic], [bsymbolic_supported=no])
+    fi
+  ;;
+  (*)
+    AC_MSG_NOTICE([*** Dynamic library only enabled on OSX and Linux ***])
+  esac
+else
+  SOEXT=
+fi
+
+# check linking of runtime library
+if test -n "$SOEXT"
+then
+  AC_MSG_NOTICE([Using LDSHARED='$LDSHARED'])
+  AC_MSG_NOTICE([Using LDFLAGS='$LDFLAGS'])
+  AC_MSG_CHECKING([whether LDSHARED can create dynamic libraries])
+  rm -f conftest.*
+  echo "void f(void){ return;}" > conftest.cpp
+  $CXX $CXXFLAGS $CPPFLAGS -c conftest.cpp 1>/dev/null 2>/dev/null
+  $LDSHARED $LDFLAGS conftest.o -o conftest.$SOEXT 1>/dev/null 2>/dev/null
+  if test -f conftest.$SOEXT
+  then
+    AC_MSG_RESULT([yes])
+  else
+    AC_MSG_RESULT([no])
+    AC_MSG_WARN([dynamic library will be disabled])
+    SOEXT=
+  fi
+  rm -f conftest.*
+fi
+PLUMED_REQUIRE_FEATURE([shared], [test -n "$SOEXT"], [requires a linker that can create a shared library])
+PLUMED_REQUIRE_FEATURE([bsymbolic], [test -n "$SOEXT" && test "$bsymbolic_supported" = yes], [requires Linux shared libraries and linker support for -Bsymbolic])
+if test -z "$SOEXT"; then
+  shared=false
+fi
+
 #### Modules with "toolchain: cuda" in module.yml ####
 # Only when such a module is enabled: their .cu files are compiled by nvcc (or hipcc with
 # --enable-hip); the kernel is still linked by the C++ compiler (LDSHARED), with the GPU runtime
@@ -1493,48 +1806,99 @@ CUDA_COMPILER=
 CUDA_FLAGS=
 KERNEL_LDFLAGS=
 cuda_modules=
-python_modules=
+PLUMED_NATIVE_EXTENSIONS=
+AC_ARG_VAR([EXTENSION_PYTHON],[Python 3.8 or newer for building separate extensions])
+AC_ARG_VAR([NVCXX],[NVIDIA C++ compiler for OpenACC extensions])
+AC_ARG_VAR([ACCTARGET],[OpenACC targets for separate extensions, default gpu])
+AC_ARG_VAR([NVCXXFLAGS],[additional OpenACC compiler and linker flags])
 toolchain_modules=$(src/maketools/module-selection src --overrides "$PLUMED_MODULE_ENABLED" "$PLUMED_MODULE_DISABLED") ||
   AC_MSG_ERROR([invalid module selection for compiler checks])
+# Follow hard dependencies so a kernel module never has to link a separate
+# extension. Header-only dependencies do not affect placement.
+separate_placements=
+for modules_name in $toolchain_modules; do
+  if test "$(plumed_module_placement "$modules_name")" = extension; then
+    separate_placements="$separate_placements $modules_name:separate-placement"
+  fi
+done
+kernel_placements=
+for placement_entry in $module_placements; do
+  case "$placement_entry" in
+    (*=kernel) kernel_placements="$kernel_placements ${placement_entry%=kernel}" ;;
+  esac
+done
+if test -n "$separate_placements"; then
+  separate_modules=$(src/maketools/resolve-modules src "$PLUMED_MODULE_ENABLED" "$PLUMED_MODULE_DISABLED" "$kernel_placements" filter "$separate_placements") ||
+    AC_MSG_ERROR([cannot place a module in the kernel when it requires a separate extension])
+else
+  separate_modules=
+fi
+separate_modules=$(printf '%s\n' "$separate_modules" | awk 'NF { printf " %s", $[]1 }')
 for modules_name in $toolchain_modules; do
   modules_file=src/$modules_name/module.yml
-  if test "$(src/maketools/module-header placement "$modules_file")" = extension ; then
-    AC_MSG_ERROR([module $modules_name can only be built as an extension, against an installed base (--with-extension-base, see extensions/README.md)])
-  fi
+  case " $separate_modules " in
+    (*" $modules_name "*)
+    if test "$shared" != true || test "$__PLUMED_HAS_DLOPEN" != yes; then
+      case " $modules_requested " in
+        (*" $modules_name "*)
+          if test "$(src/maketools/module-header toolchain "$modules_file")" != openacc; then
+            AC_MSG_NOTICE([use --with-module-placement=$modules_name=kernel to build $modules_name without shared extension support])
+          fi
+          ;;
+      esac
+      modules_unavailable="$modules_unavailable $modules_name:shared-library-support"
+      continue
+    fi
+    case "$(src/maketools/module-header toolchain "$modules_file")" in
+      cxx|cuda|python) ;;
+      openacc)
+        plumed_default_openacc
+        AC_MSG_CHECKING([whether $NVCXX can compile and link an OpenACC program])
+        cat > conftest_openacc.cpp <<_PLUMED_OPENACC_EOF
+#include <openacc.h>
+int main() { return acc_get_num_devices(acc_device_default); }
+_PLUMED_OPENACC_EOF
+        if $NVCXX $NVCXXFLAGS -acc="$ACCTARGET" conftest_openacc.cpp -o conftest_openacc$EXEEXT >&AS_MESSAGE_LOG_FD 2>&1 ; then
+          AC_MSG_RESULT([yes])
+        else
+          AC_MSG_RESULT([no])
+          rm -f conftest_openacc.cpp conftest_openacc$EXEEXT
+          modules_unavailable="$modules_unavailable $modules_name:OpenACC-compiler-and-runtime"
+          continue
+        fi
+        rm -f conftest_openacc.cpp conftest_openacc$EXEEXT
+        ;;
+    esac
+    PLUMED_NATIVE_EXTENSIONS="$PLUMED_NATIVE_EXTENSIONS $modules_name" ;;
+  esac
   if test "$(src/maketools/module-header toolchain "$modules_file")" = cuda ; then
     cuda_modules="$cuda_modules $modules_name"
   fi
-  if test "$(src/maketools/module-header toolchain "$modules_file")" = python ; then
-    python_modules="$python_modules $modules_name"
-  fi
 done
+AC_SUBST([PLUMED_NATIVE_EXTENSIONS])
 
-if test -n "$cuda_modules" ; then
+plumed_probe_cuda() {
   AC_MSG_NOTICE([Modules compiled with the cuda toolchain:$cuda_modules])
   cuda_cxxflags=
   for cuda_flag in $CXXFLAGS $OPENMP_CXXFLAGS ; do
     cuda_cxxflags="$cuda_cxxflags $cuda_flag"
   done
-  if test "$hip" = true ; then
+  if test "$[]1" = hipcc ; then
     test -n "$HIPCC" || HIPCC=hipcc
     AC_MSG_CHECKING([for the HIP compiler])
     cuda_path=`command -v "$HIPCC"`
     if test -z "$cuda_path" ; then
       AC_MSG_RESULT([no])
-      AC_MSG_ERROR([HIPCC=$HIPCC not found: it is needed by the modules$cuda_modules (set HIPCC, or disable them)])
+      return 1
     fi
     AC_MSG_RESULT([$cuda_path])
     CUDA_COMPILER="$HIPCC"
-    test -n "$HIP_ARCHITECTURES" || HIP_ARCHITECTURES=native
-    CUDA_FLAGS="-x hip"
-    for cuda_flag in $HIP_ARCHITECTURES ; do
-      CUDA_FLAGS="$CUDA_FLAGS --offload-arch=$cuda_flag"
-    done
+    CUDA_FLAGS=$(src/maketools/cuda-flags hip-options $HIP_ARCHITECTURES | paste -sd ' ' -)
     CUDA_FLAGS="$CUDA_FLAGS "`src/maketools/cuda-flags compile hipcc $cuda_cxxflags | tr '\n' ' '`
     # hipcc does not use the C++ compiler, that may be an MPI wrapper
     if grep -q __PLUMED_HAS_MPI confdefs.h ; then
       cuda_mpi=`src/maketools/cuda-flags mpi-include $CXX` ||
-        AC_MSG_ERROR([cannot find the directory of mpi.h for hipcc])
+        return 1
       CUDA_FLAGS="$CUDA_FLAGS $cuda_mpi"
     fi
     if test -z "$CUDA_LIBDIR" ; then
@@ -1542,7 +1906,6 @@ if test -n "$cuda_modules" ; then
       CUDA_LIBDIR=`cd "$CUDA_LIBDIR/../lib" 2>/dev/null && pwd`
     fi
     # the HIP runtime is a shared library
-    cuda_libs="-L$CUDA_LIBDIR -lamdhip64"
     cuda_runtime="shared HIP runtime (amdhip64)"
   else
     test -n "$NVCC" || NVCC=nvcc
@@ -1550,31 +1913,25 @@ if test -n "$cuda_modules" ; then
     cuda_path=`command -v "$NVCC"`
     if test -z "$cuda_path" ; then
       AC_MSG_RESULT([no])
-      AC_MSG_ERROR([NVCC=$NVCC not found: it is needed by the modules$cuda_modules (set NVCC, use --enable-hip for AMD GPUs, or disable them)])
+      return 1
     fi
     AC_MSG_RESULT([$cuda_path])
     CUDA_COMPILER="$NVCC"
     test -n "$NVCC_CCBIN" || NVCC_CCBIN=`src/maketools/cuda-flags host-compiler $CXX`
     CUDA_FLAGS="-ccbin $NVCC_CCBIN "`src/maketools/cuda-flags compile nvcc $cuda_cxxflags | tr '\n' ' '`
     if test -z "$CUDA_LIBDIR" ; then
-      for cuda_dir in `src/maketools/cuda-flags libdirs $NVCC` ; do
-        if test -f "$cuda_dir/libcudart_static.a" || test -f "$cuda_dir/libcudart.so" ; then
-          CUDA_LIBDIR="$cuda_dir"
-          break
-        fi
-      done
+      CUDA_LIBDIR=$(src/maketools/cuda-flags runtime-dir so $NVCC)
     fi
-    test -n "$CUDA_LIBDIR" || AC_MSG_ERROR([cannot find the CUDA runtime library: set CUDA_LIBDIR])
+    test -n "$CUDA_LIBDIR" || return 1
     # The static runtime (the default, as nvcc does) lets the kernel load also on machines
     # without the CUDA toolkit or a GPU: the driver is opened at the first use.
     if test "$with_cudart" = static ; then
-      cuda_libs="-L$CUDA_LIBDIR -lcudart_static -ldl -lrt -lpthread"
       cuda_runtime="static CUDA runtime"
     else
-      cuda_libs="-L$CUDA_LIBDIR -lcudart"
       cuda_runtime="shared CUDA runtime"
     fi
   fi
+  cuda_libs="-L$CUDA_LIBDIR $(src/maketools/cuda-flags runtime "$[]1" "$with_cudart" | paste -sd ' ' -)"
   # no -L for the directories that the linker searches anyway
   case "$CUDA_LIBDIR" in
   (/usr/lib|/usr/lib/|/usr/lib64|/usr/lib64/|/lib|/lib64|/usr/lib/*-linux-gnu|/usr/lib/*-linux-gnu/)
@@ -1612,76 +1969,145 @@ _PLUMED_CUDA_EOF
   AC_MSG_RESULT([$cuda_ok])
   if test "$cuda_ok" = no ; then
     cat conftest_cuda.log >&AS_MESSAGE_LOG_FD
-    cat conftest_cuda.log
     rm -f conftest*
-    AC_MSG_ERROR([cannot compile or link a CUDA file with $CUDA_COMPILER (see above), needed by the modules$cuda_modules])
+    return 1
   fi
   rm -f conftest*
-  LIBS="$LIBS $cuda_libs"
-  # When the kernel is loaded at runtime, the wrapper unloads it with dlclose when PLUMED is
-  # destroyed (PLUMED_LOAD_DLCLOSE). MD codes destroy PLUMED before freeing their own GPU memory,
-  # and unloading the kernel would finalize the GPU runtime it contains. With nodelete
-  # the kernel is never unloaded: the runtime is finalized at process exit.
-  if test "$(uname)" = Linux ; then
-    KERNEL_LDFLAGS="-Wl,-z,nodelete"
+
+}
+EXTENSION_CUDA_BACKEND=nvcc
+if test -n "$cuda_modules" || test "$enable_hip" = yes; then
+  cuda_saved_libdir=$CUDA_LIBDIR
+  cuda_backends=$(src/maketools/cuda-flags backends "$enable_hip" "$NVCC" "$cuda_saved_libdir") ||
+    AC_MSG_ERROR([cannot determine CUDA toolchain candidates])
+  for cuda_backend in $cuda_backends; do
+    CUDA_LIBDIR=$cuda_saved_libdir
+    if plumed_probe_cuda "$cuda_backend"; then
+      EXTENSION_CUDA_BACKEND=$cuda_backend
+      break
+    fi
+    CUDA_COMPILER=
+  done
+  PLUMED_REQUIRE_FEATURE([hip], [test -n "$CUDA_COMPILER"], [requires a usable HIP compiler and runtime])
+  if test -z "$CUDA_COMPILER"; then
+    CUDA_FLAGS=
+    for modules_name in $cuda_modules; do
+      modules_unavailable="$modules_unavailable $modules_name:CUDA-or-HIP-compiler-and-runtime"
+    done
   fi
 fi
+if test -n "$PLUMED_NATIVE_EXTENSIONS"; then
+  test -n "$EXTENSION_PYTHON" || EXTENSION_PYTHON=python3
+  if ! plumed_usable_extension_python "$EXTENSION_PYTHON" >&AS_MESSAGE_LOG_FD 2>&1; then
+    for modules_name in $PLUMED_NATIVE_EXTENSIONS; do
+      case " $modules_unavailable " in
+        (*" $modules_name:"*) continue ;;
+      esac
+      modules_unavailable="$modules_unavailable $modules_name:Python-3.8-or-newer"
+    done
+  fi
+fi
+plumed_skip_unavailable_modules
+for modules_name in $PLUMED_NATIVE_EXTENSIONS; do
+  case " $PLUMED_MODULE_DISABLED " in
+    (*" $modules_name "*)
+      PLUMED_NATIVE_EXTENSIONS=$(echo "$PLUMED_NATIVE_EXTENSIONS" | sed "s/ $modules_name / /g; s/ $modules_name$//")
+      ;;
+  esac
+done
+AC_SUBST(EXTENSION_CUDA_BACKEND)
+AC_SUBST(CUDA_LIBDIR)
+AC_SUBST(NVCCFLAGS)
+AC_SUBST(HIP_ARCHITECTURES)
+AC_SUBST(with_cudart)
+AC_SUBST(python_embed_bin)
+# Only modules remaining in the kernel contribute their CUDA runtime to it.
+for modules_name in $cuda_modules; do
+  case " $PLUMED_NATIVE_EXTENSIONS $PLUMED_MODULE_DISABLED " in
+    (*" $modules_name "*) continue ;;
+  esac
+  LIBS="$LIBS $cuda_libs"
+  # The host may hold GPU memory after the PLUMED wrapper closes the kernel.
+  if test "$(uname)" = Linux; then
+    KERNEL_LDFLAGS="-Wl,-z,nodelete"
+  fi
+  break
+done
 AC_SUBST(CUDA_COMPILER)
 AC_SUBST(CUDA_FLAGS)
 AC_SUBST(KERNEL_LDFLAGS)
 
-#### Modules with "toolchain: python" in module.yml ####
-# Only when such a module is requested by name (e.g. --enable-modules=+pycv): they are
-# compiled with the headers of the Python given by PYTHON_BIN (default: python3) and of
-# its pybind11 (>=3.0), and the kernel links its shared libpython: the kernel then
-# works with that Python version only (as an extension, one build per Python version).
-PYTHON_EMBED_CPPFLAGS=
-if test -n "$python_modules" ; then
-  test -n "$python_embed_bin" || python_embed_bin=python3
-  case "$(uname)" in
-  (Darwin) python_embed_soext=dylib ;;
-  (*) python_embed_soext=so ;;
-  esac
-  AC_MSG_CHECKING([the Python embedded by the modules$python_modules])
-  if ! command -v "$python_embed_bin" >/dev/null 2>&1 ; then
-    AC_MSG_RESULT([no])
-    AC_MSG_ERROR([PYTHON_BIN=$python_embed_bin not found: it is needed by the modules$python_modules (set PYTHON_BIN, or disable them)])
-  fi
-  if ! python_embed_settings=$("$python_embed_bin" "$srcdir/extensions/python_embed.py" "$python_embed_bin" "$python_embed_soext" 2>conftest_python.err) ; then
-    AC_MSG_RESULT([no])
-    AC_MSG_ERROR([$(cat conftest_python.err): it is needed by the modules$python_modules (set PYTHON_BIN, or disable them)])
-  fi
-  rm -f conftest_python.err
-  python_embed_version=$(echo "$python_embed_settings" | sed -n 1p)
-  PYTHON_EMBED_CPPFLAGS=$(echo "$python_embed_settings" | sed -n 2p)
-  python_embed_libs=$(echo "$python_embed_settings" | sed -n 3p)
-  AC_MSG_RESULT([Python $python_embed_version ($python_embed_bin)])
-  AC_MSG_CHECKING([whether a program embedding Python $python_embed_version compiles and links])
-  cat > conftest_python.cpp <<_PLUMED_PYTHON_EOF
-#include <pybind11/embed.h>
-int main() {
-  pybind11::scoped_interpreter interpreter;
-  return 0;
+# Optional probes prepend their library flags. Drop those contributions when
+# their consumers live entirely in separate extensions or were skipped.
+# Preserve an explicit feature switch when no module consumes the feature.
+kernel_requirements=$(src/maketools/module-selection src --overrides "$PLUMED_MODULE_ENABLED" "$PLUMED_MODULE_DISABLED" requirements) ||
+  AC_MSG_ERROR([cannot read final module requirements])
+module_feature_location() {
+  printf '%s\n' "$kernel_requirements" | while read -r requirement_module requirement_features; do
+    case " $requirement_features " in
+      (*" $[]1 "*)
+        case " $PLUMED_NATIVE_EXTENSIONS " in
+          (*" $requirement_module "*) echo extension ;;
+          (*) echo kernel ;;
+        esac ;;
+    esac
+  done
 }
-_PLUMED_PYTHON_EOF
-  python_embed_ok=no
-  if eval "$CXX $CXXFLAGS $CPPFLAGS $PYTHON_EMBED_CPPFLAGS conftest_python.cpp -o conftest_python$EXEEXT $LDFLAGS $python_embed_libs $LIBS" >conftest_python.log 2>&1 ; then
-    python_embed_ok=yes
+remove_non_kernel_feature() {
+  feature_name=$[]1
+  feature_libs=$[]2
+  feature_locations=$(module_feature_location "$feature_name")
+  case "$feature_locations" in
+    (*kernel*) return ;;
+    ("") test "${3-no}" != yes || return ;;
+  esac
+  # The compiler/linker for the extension probes this feature separately.
+  feature_define="__PLUMED_HAS_${feature_name}"
+  sed "/^#define $feature_define /d" confdefs.h > confdefs.tmp &&
+    mv confdefs.tmp confdefs.h
+  if test -n "$feature_libs"; then
+    case "$LIBS" in
+      (*"$feature_libs "*) LIBS=${LIBS%%"$feature_libs "*}${LIBS#*"$feature_libs "} ;;
+    esac
   fi
-  AC_MSG_RESULT([$python_embed_ok])
-  if test "$python_embed_ok" = no ; then
-    cat conftest_python.log >&AS_MESSAGE_LOG_FD
-    cat conftest_python.log
-    rm -f conftest_python*
-    AC_MSG_ERROR([cannot compile or link a program embedding Python $python_embed_version (see above), needed by the modules$python_modules])
-  fi
-  rm -f conftest_python*
-  LIBS="$LIBS $python_embed_libs"
-  # the feature python_embed of the kernel (plumed modules --has-feature python_embed)
-  AC_DEFINE([__PLUMED_HAS_PYTHON_EMBED])
-  AC_MSG_NOTICE([The modules$python_modules embed Python $python_embed_version: the kernel works only with this Python version])
-fi
-AC_SUBST(PYTHON_EMBED_CPPFLAGS)
+}
+remove_non_kernel_feature BOOST_SERIALIZATION "$boost_added_LIBS" "${enable_boost_serialization-no}"
+remove_non_kernel_feature FFTW "$fftw_added_LIBS" "${enable_fftw-no}"
+remove_non_kernel_feature LIBMETATOMIC "$metatomic_added_LIBS" "${enable_libmetatomic-no}"
+# A kernel build of metatomic uses the Torch libraries even if other Torch
+# modules are routed separately.
+case "$(module_feature_location LIBMETATOMIC)" in
+  (*kernel*) ;;
+  (*) remove_non_kernel_feature LIBTORCH "$torch_added_LIBS" "${enable_libtorch-no}" ;;
+esac
+# Retain Torch registration libraries when their modules are in the kernel.
+case "$(module_feature_location LIBTORCH) $(module_feature_location LIBMETATOMIC)" in
+  (*kernel*) PLUMED_CHECK_LDFLAGS([-Wl,--no-as-needed]) ;;
+esac
+remove_non_kernel_feature LIBITENSOR "$ITENSOR_LIBS" "${enable_libitensor-no}"
+remove_non_kernel_feature KENREF "$KENREF_LIBS"
+case "$(module_feature_location KENREF)" in
+  (*kernel*)
+    # With --enable-rpath, include the directories configured by pkg-config.
+    for kenref_flag in $KENREF_LIBS; do
+      case "$kenref_flag" in
+        (-L*)
+          kenref_libdir=${kenref_flag#-L}
+          case ":$LIBRARY_PATH:" in
+            (*":$kenref_libdir:"*) ;;
+            (*) LIBRARY_PATH="$kenref_libdir${LIBRARY_PATH:+:$LIBRARY_PATH}" ;;
+          esac ;;
+      esac
+    done
+    export LIBRARY_PATH ;;
+esac
+
+case "$(module_feature_location PYTHON_EMBED)" in
+  (*kernel*) LIBS="$LIBS $python_embed_libs" ;;
+  (*) remove_non_kernel_feature PYTHON_EMBED ""
+      PYTHON_EMBED_CPPFLAGS= ;;
+esac
+
 
 #### Options for dynamic library to work properly ####
 AC_SUBST(SOEXT)
@@ -1691,55 +2117,13 @@ AC_SUBST(LD_MAIN_RUNPATH)
 AC_SUBST(STATIC_LIBS)
 
 AC_SUBST(MPIEXEC)
+AC_SUBST([EXTENSION_RPATH], ["$rpath"])
 
-if test "$shared" = true ; then
-  case `(uname)` in
-  (Darwin)
-    AC_MSG_NOTICE([*** Special settings for dynamic libraries on OSX ***])
-    AC_MSG_NOTICE([Dynamic library extension is 'dylib'])
-    AC_MSG_NOTICE([LDSHARED needs special flags])
-    SOEXT=dylib
-    LDSHARED="$LDSHARED -dynamiclib -Wl,-headerpad_max_install_names"
-    if test "$rpath" = true ; then
-      AC_MSG_NOTICE([Switching off rpath on OSX])
-      rpath=false
-    fi
-  ;;
-  (Linux)
-    AC_MSG_NOTICE([*** Special settings for dynamic libraries on Linux ***])
-    AC_MSG_NOTICE([Dynamic library extension is 'so'])
-    AC_MSG_NOTICE([LDSHARED and LDFLAGS need special flags])
-    SOEXT=so
-    LDSHARED="$LDSHARED -shared"
-    PLUMED_CHECK_LDFLAGS([-rdynamic])
-    if test "$bsymbolic" = true ; then
-      PLUMED_CHECK_LDFLAGS([-Wl,-Bsymbolic])
-    fi
-  ;;
-  (*)
-    AC_MSG_NOTICE([*** Dynamic library only enabled on OSX and Linux ***])
-  esac
-fi
-
-# check linking of runtime library
-if test -n "$SOEXT"
-then
-  AC_MSG_NOTICE([Using LDSHARED='$LDSHARED'])
-  AC_MSG_NOTICE([Using LDFLAGS='$LDFLAGS'])
-  AC_MSG_CHECKING([whether LDSHARED can create dynamic libraries])
-  rm -f conftest.*
-  echo "void f(void){ return;}" > conftest.cpp
-  $CXX $CXXFLAGS $CPPFLAGS -c conftest.cpp 1>/dev/null 2>/dev/null
-  $LDSHARED $LDFLAGS conftest.o -o conftest.$SOEXT 1>/dev/null 2>/dev/null
-  if test -f conftest.$SOEXT
-  then
-    AC_MSG_RESULT([yes])
-  else
-    AC_MSG_RESULT([no])
-    AC_MSG_WARN([dynamic library will be disabled])
-    SOEXT=
-  fi
-  if test -n "$SOEXT" && test "$rpath" = true ; then
+LD_MAIN_RUNPATH=
+if test -n "$SOEXT" && test "$rpath" = true && test "$(uname)" = Linux; then
+    rm -f conftest.*
+    echo "void f(void){ return;}" > conftest.cpp
+    $CXX $CXXFLAGS $CPPFLAGS -c conftest.cpp 1>/dev/null 2>/dev/null
     # Empty path components would make the loader search the working directory.
     runtime_path=`printf '%s\n' "$libdir:$LIBRARY_PATH" | sed 's/::*/:/g; s/^://; s/:$//'`
     rm -f conftest.$SOEXT
@@ -1775,9 +2159,9 @@ then
     else
       AC_MSG_WARN([readelf not available, no way to set rpath])
     fi
-  fi
-  rm -f conftest.*
+    rm -f conftest.*
 fi
+PLUMED_REQUIRE_FEATURE([rpath], [test -n "$LD_MAIN_RUNPATH"], [requires Linux shared libraries and linker support for runtime paths])
 #### Options for dynamic library to work properly ####
 
 AC_SUBST(make_doc)
@@ -1815,6 +2199,7 @@ then
 else
   AC_MSG_NOTICE([Manuals will not be generated])
 fi
+PLUMED_REQUIRE_FEATURE([doc], [test "$make_doc" = yes], [requires Doxygen 1.8 or newer])
 
 AC_SUBST(make_pdfdoc)
 make_pdfdoc=""
@@ -1907,6 +2292,7 @@ if test "$absolute_install_name" = false ; then
     use_absolute_soname=no
   fi
 fi
+PLUMED_REQUIRE_FEATURE([absolute-install-name], [test "$SOEXT" = dylib && test "$use_absolute_soname" = yes], [requires a macOS shared library])
 
 AC_SUBST(use_loader_path)
 if test "$SOEXT" = "dylib" ; then
@@ -1918,6 +2304,7 @@ if test "$SOEXT" = "dylib" ; then
 else
   use_loader_path=no
 fi
+PLUMED_REQUIRE_FEATURE([loader-path], [test "$use_loader_path" = yes], [requires a macOS shared library])
 
 #### This further tests are required to allow linking with non c++ compiler
 AC_MSG_NOTICE([PLUMED seems to be configured properly!])
@@ -1962,6 +2349,7 @@ EOF
 done
 
 fi
+PLUMED_REQUIRE_FEATURE([ld-r], [test -n "$LD_RO"], [requires a linker that can group object files])
 
 AC_SUBST(AR_CR)
 AR_CR=
@@ -2003,6 +2391,7 @@ EOF
 done
 
 fi
+PLUMED_REQUIRE_FEATURE([ar-cr], [test -n "$AR_CR"], [requires ar and a linker that can read its archives])
 
 make_static_archive=no
 AC_SUBST(make_static_archive)
@@ -2053,6 +2442,7 @@ EOF
     AC_MSG_RESULT([no])
   fi
 fi
+PLUMED_REQUIRE_FEATURE([static-archive], [test "$make_static_archive" = yes], [requires a usable static library with linked object constructors])
 
 if test "${static_patch}" = true ; then
 
@@ -2114,6 +2504,7 @@ EOF
       fi
     done
     if test -z "$found" ; then
+      PLUMED_REQUIRE_FEATURE([static-patch], [false], [requires the configured $name compiler to link C++ objects])
       AC_MSG_WARN([You might have problems linking $name programs.])
       AC_MSG_WARN([Please add c++ library to LIBS])
     fi
@@ -2124,7 +2515,7 @@ EOF
 done
 
 else
-AC_MSG_NOTICE([Static patching is disabled, thus tests required for static patching will be skipped])
+AC_MSG_NOTICE([Skipping the C and Fortran link checks for static patching])
 fi
 
 if test "$prefix" = NONE
@@ -2242,6 +2633,18 @@ modules_final=$(src/maketools/module-selection src --overrides "$PLUMED_MODULE_E
   AC_MSG_ERROR([cannot report enabled modules])
 modules_final=$(echo "$modules_final" | tr '\n' ' ')
 AC_MSG_NOTICE([Enabled modules: $modules_final])
+
+if test -n "$PLUMED_NATIVE_EXTENSIONS"; then
+  if test -z "$SOEXT" || test "$__PLUMED_HAS_DLOPEN" != yes; then
+    AC_MSG_ERROR([separate modules require shared libraries and dynamic loading:$PLUMED_NATIVE_EXTENSIONS])
+  fi
+  for modules_name in $PLUMED_NATIVE_EXTENSIONS; do
+    plumed_module_disable "$modules_name"
+  done
+  src/maketools/resolve-modules src "$PLUMED_MODULE_ENABLED" "$PLUMED_MODULE_DISABLED" "$PLUMED_NATIVE_EXTENSIONS" check ||
+    AC_MSG_ERROR([a kernel module depends on a separate extension])
+  AC_MSG_NOTICE([Separate modules:$PLUMED_NATIVE_EXTENSIONS])
+fi
 
 # Normalize the two persistent override lists; no module state files are written.
 PLUMED_MODULE_ENABLED=$(echo "$PLUMED_MODULE_ENABLED" | xargs)

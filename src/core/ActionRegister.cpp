@@ -22,7 +22,10 @@
 #include "ActionRegister.h"
 #include "ModuleMap.h"
 #include "Action.h"
+#include "PlumedMain.h"
+#include "config/Config.h"
 #include <algorithm>
+#include <set>
 
 namespace PLMD {
 
@@ -56,21 +59,39 @@ std::unique_ptr<Action> ActionRegister::create(const std::vector<void*> & images
 } catch (PLMD::ExceptionRegisterError &e ) {
   auto& actionName = e.getMissingKey();
   e <<"Action \"" << actionName << "\" is not known.";
-  if (getModuleMap().count(actionName)>0) {
-    const auto & module=getModuleMap().at(actionName);
-    if(module.rfind("plugins/",0)==0) {
-      // e.g. the GPU versions of the actions (USEGPU), provided by plugins/openaccPTM
-      e << "\nAn Action named \""
-        << actionName
-        << "\" is provided by the plugin in "
-        << module
-        << " of the PLUMED sources.\nPlease compile it and load it with LOAD before this action.";
+  const auto candidates=getModuleMap().equal_range(actionName);
+  std::set<std::string> providers;
+  for(auto entry=candidates.first; entry!=candidates.second; ++entry) {
+    providers.insert(entry->second);
+  }
+  if(ao.plumed.isOnDemandLoadingEnabled() && !providers.empty()) {
+    const auto builtin=config::getBuiltInModules();
+    for(const auto& module:providers) {
+      if(std::find(builtin.begin(),builtin.end(),module)==builtin.end()) {
+        e << "\nModule " << module << " is not installed.";
+      } else {
+        e << "\nThe built-in module " << module << " does not provide this action in this build.";
+      }
+    }
+  } else if(providers.size()>1) {
+    e << "\nPossible modules:";
+    for(const auto& provider:providers) {
+      e << " " << provider;
+    }
+    e << ". Select the intended extension with LOAD MODULE.";
+  } else if(!providers.empty()) {
+    const auto& module=*providers.begin();
+    e << "\nAn Action named \""
+      << actionName
+      << "\" is provided by module \""
+      << module << "\"";
+    if(module=="gpu_openacc") {
+      e << ", which is built separately with the NVIDIA HPC SDK."
+        << "\nPlease install it (see the documentation of the module) and load it with LOAD MODULE="
+        << module << " before this action.";
     } else {
-      e << "\nAn Action named \""
-        <<actionName
-        <<"\" is available in module \""
-        << module
-        << "\".\nPlease consider installing PLUMED with that module enabled.";
+      e << ".\nFor a separately installed module, add LOAD MODULE=" << module
+        << " before this action. Otherwise install PLUMED with " << module << " enabled.";
     }
   } else if(actionName.size()>3 && actionName.compare(actionName.size()-3,3,"ACC")==0) {
     // the shortcuts redirect the input with USEGPU to these GPU versions
@@ -116,13 +137,13 @@ std::vector<std::string> ActionRegister::getActionNames() const {
   return visibleKeys();
 }
 
-ActionRegister::ID ActionRegister::add(std::string key,creator_pointer cp,keywords_pointer kp) {
+ActionRegister::ID ActionRegister::add(std::string key,creator_pointer cp,keywords_pointer kp,const void* anchor) {
   // this force each action to be registered as an uppercase string
   if ( std::any_of( std::begin( key ), std::end( key ), []( char c ) {
   return ( std::islower( c ) )
            ;
   } ) ) plumed_error() << "Action: " + key + " cannot be registered, use only UPPERCASE characters";
-  return RegisterBase::add(key,Pointers{cp,kp},reinterpret_cast<const void*>(cp));
+  return RegisterBase::add(key,Pointers{cp,kp},anchor?anchor:reinterpret_cast<const void*>(cp));
 }
 
 bool ActionRegister::getKeywords(const std::string& action, Keywords& keys) {

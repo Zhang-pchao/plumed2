@@ -5,9 +5,43 @@ Each extension is rebuilt for every base update and pinned to its exact version
 and conda build. Serial, MPICH and Open MPI use the same extension through mpiw.
 Only hard native dependencies are honored; shortcut dependencies are not tracked.
 
+## Source builds
+
+Without a module option, `./configure` selects `default-on` modules whose
+libraries and toolchain are usable. The keyword
+`all` also considers `default-off` modules. Missing requirements are reported
+and automatic candidates are skipped. A named request such as
+`--enable-modules=+fourier` fails if its requirements are unavailable.
+Use `--enable-modules=-fourier` to omit that module, or start with
+`--enable-modules=none` to select only the mandatory modules and add others by
+name. Automatic selection and `all` discover existing dependencies.
+KEnRef defaults to `--enable-kenref=auto`, which uses an existing library when
+the module is selected. `--enable-kenref` requires the module and permits
+fetching its library. `--disable-kenref` excludes the module.
+
+Automatic toolchain detection tries CUDA first and can fall back to HIP.
+Use `--enable-hip` to require HIP, or `--disable-hip` to use only CUDA for
+modules that support either backend.
+Both build modes follow the same backend preference and honor an explicit CUDA
+compiler or library directory in automatic mode. A native build tries to compile
+and link with each allowed backend. An extension-only configuration selects an
+available compiler, and the extension build uses the installed base's C++ and
+linker settings.
+
+Modules that require additional libraries or runtimes are placed in separate
+libraries by default. Conda uses the same placement declarations. To change placement without changing which modules configure selects,
+use `--with-module-placement=fourier=kernel`, or list more than one assignment
+as `--with-module-placement=fourier=kernel,drr=extension`.
+A compatible kernel placement keeps the dependency in its native link.
+
 ## Build against an installed base
 
-Use the same source version and a compatible compiler/toolchain as the base:
+Use the same source version and a compatible compiler/toolchain as the base.
+Pass an installed prefix containing `bin/plumed`, or pass the absolute path to
+the installed executable if its name or binary directory is customized. The
+builder queries that executable for the location of the shared kernel and
+headers. The prefix form also supports a standard-layout base without the
+`info` command.
 
 ```sh
 ./configure --with-extension-base=/path/to/base \
@@ -16,13 +50,52 @@ make
 make install
 ```
 
-This builds VES, PAMM and its hard adjmat dependency; it does not rebuild or
-install a kernel. Python 3 is needed for this build interface, not at runtime.
+For example, to add an extension to a base configured with a program suffix
+and custom library directory, run:
+
+```sh
+./configure --with-extension-base=/site/plumed/bin/plumed-2.11 \
+  --enable-extension-modules=ves
+make
+make install
+```
+
+By default, the extension installs alongside the selected kernel, using that
+installation's header and library directories. With a distinct `--prefix`, it
+installs under that prefix's `lib` and `include` directories, and uses the selected
+base's program name for libraries, headers and registration paths.
+For package staging, use `make install DESTDIR=/path/to/staging`. The stage
+contains the configured extension prefix, and the extension's links and headers
+refer to their final installation paths.
+
+The first example builds VES, PAMM and its hard adjmat dependency without
+rebuilding the kernel. A hard dependency already installed as an extension of
+the same base build is reused unless explicitly selected. Configure and build
+require Python 3.8 or later. Once `make` succeeds, `make install` publishes the
+prepared files using Bash and system file utilities. Run `make` again to refresh
+the prepared files after source or build-option changes. If the installed base
+changes between build and install, reconfigure and build the extensions again.
+
+A source build can also build a selected C++ module declared with
+`placement: extension` alongside the kernel. OpenACC uses this route when the
+NVIDIA compiler and dynamic loading are available. The extension
+build uses Python 3.8 or later. Set `EXTENSION_PYTHON` to choose that interpreter. For HPC
+packaging, exclude the modules you plan to ship separately with
+`--enable-modules=-NAME`, install the base, and use the installed-base
+build above with separate prefixes. The source build keeps extension files in
+`_extensions/native` for use from the build tree. The top-level `make` also
+prepares the kernel and extensions for installation. If publication fails,
+`make install` restores the previous files. Source the generated `sourceme.sh`
+to expose these registrations through `PLUMED_MODULE_PATH` when running PLUMED
+from the build tree. The regression targets set the search path automatically.
+When shared libraries or dynamic loading are unavailable, modules that support
+kernel placement go into the kernel if their dependencies are usable and no
+explicit extension placement was requested. OpenACC requires shared extension support.
 The installed base supplies its compiler flags and public headers. An explicitly
 set CXX/CXXFLAGS/CPPFLAGS can adapt paths/toolchain activation for a package build;
 it remains the builder's responsibility to preserve C++ ABI compatibility.
-When using Make, pass overrides as command-line assignments, for example
-`make CXX=/path/to/compatible-c++ install`. Assignments in `Makefile.conf` take
+Pass overrides to the build as Make command-line assignments, for example
+`make CXX=/path/to/compatible-c++`. Assignments in `Makefile.conf` take
 precedence over ordinary shell environment variables.
 Modules with `toolchain: python` (pycv) embed a Python interpreter: they are
 built for one Python version, the one given by `PYTHON_BIN` (by default, the
@@ -37,66 +110,100 @@ make install
 ```
 
 The registration declares the variant `python3.12`; at runtime the embedded
-interpreter is that Python, which must also provide numpy. With a single Python
-version, pycv can also be compiled into the kernel (`./configure
---enable-modules=+pycv PYTHON_BIN=python3.12`, see the documentation of pycv).
-Available optional native features are detected with compile/link probes against
-this installation, independently of the base's feature macros. For this loading
-proof of concept every selected module is built even when an optional library
-is unavailable. Such a module can offer fewer actions; developers will later
-classify which libraries are compulsory.
+interpreter is that Python, which must also provide numpy. Native configure
+builds pycv as an extension when Python support is enabled and the chosen
+interpreter has usable embedding headers and libraries. Use
+`--with-module-placement=pycv=kernel` for a native single-version kernel build. See the pycv documentation
+for selecting the interpreter and controlling module selection.
+Each extension checks its declared native requirements with compile and link
+probes. A missing required library prevents the build. Optional features
+declared by the module may still be disabled when unavailable.
 
-Each package owns its library in `PREFIX/lib` and a small `.plumed` registration
-file in `PREFIX/lib/plumed/plugins`. The file declares `module`, exact `build`,
+Each package owns its library in the selected library directory and a small
+`.plumed` registration under `PROGRAM/plugins` in that directory. The file
+declares `module`, exact `build`,
 `library` (relative to the registration directory), optional `variant`, and
 `requires` (direct hard module dependencies). Compatibility of the complete
 selected dependency closure is checked before loading it. Its native shared
 library links must independently resolve every dependency.
+With a native `--program-suffix` build, the installed program name replaces
+`plumed` in the extension library name and registration directory.
+
+### Removing a separately installed extension
+
+Use the package manager to remove packaged extensions. For an extension
+installed from source, remove its `libPROGRAM-ext-NAME.so` (or `.dylib` on
+macOS), its `NAME.plumed` and `NAME.json` files in `PROGRAM/plugins` under the
+library directory, and its `PROGRAM/NAME` header directory under the include
+directory, if present. For `pycv`, also remove `libPROGRAM-ext-pycv-python.dylib`
+if present. Keep any hard dependencies still used by other extensions. The base
+`make uninstall` preserves separately installed extensions.
 
 ## Loading
 
 The directory beside the actual loaded kernel is discovered automatically.
-`PLUMED_PLUGIN_PATH` adds colon-separated registration directories (semicolons
-on Windows), including
-separate HPC installations. HPC modulefiles must expose the registration
-directories of hard module dependencies too, typically through modulefile
-dependencies; native library search paths alone do not supply registration metadata.
+`PLUMED_MODULE_PATH` adds colon-separated registration directories (semicolons
+on Windows), including separate HPC installations. Sites can use their
+environment modulefiles to expose the registration directories of an extension
+and its hard dependencies.
+For example, a site can write a Tcl modulefile for a Fourier extension built
+against its `plumed/2.11` installation:
+
+```tcl
+#%Module1.0
+prereq plumed/2.11
+prepend-path PLUMED_MODULE_PATH /site/plumed/fourier/lib/plumed/plugins
+```
+
 Empty elements do not search the current directory.
 Discovery is cached for this kernel; install/remove changes take effect in a new
 process. A missing directory is normal. Broken selected registrations or failed
 loads are errors. Recursive extension activation from library initialization
 is rejected with the name of the module being loaded.
 
-Disable eager loading with `PLUMED_AUTOLOAD=0`; named loading still works:
+To select a module explicitly, use `LOAD MODULE` in the input or
+`--load-module` on the command line:
 
 ```plumed
-LOAD MODULE=ves
+LOAD MODULE=fourier
 ```
 
 ```sh
-PLUMED_AUTOLOAD=0 plumed --load-module=ves driver --plumed plumed.dat --noatoms
-plumed modules --has ves
+plumed --load-module=fourier driver --plumed plumed.dat --noatoms
+plumed --load-module=fourier modules --has fourier
 plumed modules --list
 ```
 
 Explicit loading affects only the requesting object or CLI context. Hard
 dependencies become available silently in that context. Repeated loads, including
 already-built-in modules, succeed without changing visibility elsewhere.
-Autoloaded modules are shared while kernel clients are alive. Their shared
-handles are released after the last client's actions and per-object handles,
-before the wrapper closes the kernel. A later client can autoload them again.
+With `PLUMED_AUTOLOAD=AUTO` (the default when unset), requesting an action
+listed in PLUMED's source action map loads its installed extension and hard
+dependencies in the requesting PLUMED instance. Invoking a mapped command, such
+as `plumed drr_tool`, also loads its installed extension. Actions that are already
+visible take precedence. If multiple
+extensions can provide the action, select the intended module explicitly.
+Extensions outside the source action map and backends such as CUDA Voronoi can
+be enabled with `LOAD MODULE=...`. Use `PLUMED_AUTOLOAD=0` for explicit loading or
+`PLUMED_AUTOLOAD=1` for eager loading of all registered extensions. Eagerly
+loaded modules share handles while kernel clients are alive. Unrecognized
+`PLUMED_AUTOLOAD` values produce a startup error.
 `plumed modules --list` reports built-in and successfully loaded modules.
-`plumed modules --has ves pamm` checks all requested modules and returns 0 only
+`plumed --load-module=fourier modules --library fourier` prints the path of a
+separately built Fourier library.
+`plumed modules --has ves opes` checks all requested modules and returns 0 only
 when all are visible; `-q` suppresses output. Runtime native feature checks use
 `plumed modules --has-feature libtorch`; they combine the base features with
 features exported by visible extension libraries. This reports availability in
 this invocation, including silently loaded dependencies, rather than installation
-alone. `PLUMED_AUTOLOAD=0` affects these queries normally.
+alone.
 
-Action metadata commands (`manual`, `gentemplate --list`, `gen_json`, and
-`gen_vim`) use the same runtime selection. For example,
-`PLUMED_AUTOLOAD=0 plumed --load-module=ves gentemplate --list` lists the base
-and VES actions, with their logical names. Installed Bash completion also
+`plumed manual --action NAME` loads the provider of the requested action or
+command in `AUTO` mode. Bulk metadata commands such as `gentemplate --list`,
+`gen_json`, and `gen_vim` report the visible registrations. To include all
+registered extensions, run them with `PLUMED_AUTOLOAD=1`. For example,
+`plumed --load-module=fourier gentemplate --list` lists the base
+and Fourier actions, with their logical names. Installed Bash completion also
 forwards explicit global `--load-module` selections into its inquiry, so commands
 provided by optional modules can be completed. The installed JSON and Vim files
 are build-time snapshots; use `gen_json` for a fresh JSON snapshot. Interactive
@@ -105,31 +212,32 @@ Vim support updates its own cache as described in `new-manual/vim.md`.
 Both `plumed config` and standalone `plumed-config` describe the static base
 build, including module and library features. The standalone script can be used
 when cross compiling without executing the target kernel. For example, installing
-PyTorch can make `plumed modules --has-feature libtorch` succeed while
+PyTorch allows `plumed --load-module=pytorch modules --has-feature libtorch` while
 `plumed config has libtorch` still describes a base built without Torch.
 
-Two variants with the same module identity are an error. HPC modulefiles should
-expose only the selected variant's directory. For troubleshooting,
-`PLUMED_MODULE_OVERRIDE='name=/absolute/library;other=/absolute/library'` selects
-exact libraries among registrations; it does not bypass compatibility checks or
+Loading a module is ambiguous when two variants of it are registered. HPC
+modulefiles should expose only the selected variant's directory. For troubleshooting,
+`PLUMED_MODULE_OVERRIDE='name=/absolute/library:other=/absolute/library'` selects
+exact libraries among registrations. Like `PLUMED_MODULE_PATH`, it uses semicolons
+on Windows. It does not bypass compatibility checks or
 make mutually incompatible variants usable together. Native dependency search
 paths remain the responsibility of the library build and HPC modulefile.
 
-## Existing plugins
+## Plugins built outside the PLUMED sources
 
-Plugins use the same registration format and loading contract. Generate an
+A library built outside the PLUMED sources can use the same registration format
+and loading contract as the modules. Generate an
 identity translation unit and registration file before the plugin's own build:
 
 ```sh
 python3 extensions/register.py --plumed /path/to/base/bin/plumed \
-  --module openacc_ptm --variant nvhpc25.11 --features OPENACC \
-  --library ../../plumedOpenACC.so --output plugin-registration
+  --module myplugin --library ../../libMyPlugin.so --output plugin-registration
 ```
 
 Compile `plugin-registration/module_identity.cpp` into the plugin library, link
 to the selected base kernel and its native dependencies, then install the library
 and `.plumed` file at the declared locations. Use the platform library suffix.
-Separate conda recipes provide the Python, CUDA and OpenACC variants described
+Separate conda recipes provide the Python, CUDA and OpenACC modules described
 below. Ordinary CI validates compilation, loading and OpenACC host execution;
 GPU numerical validation uses the channel-based Colab notebook after publication.
 
@@ -139,7 +247,7 @@ The inventory and conda recipes, including `conda/plumed/meta.yaml`, are generat
 `python3 extensions/conda_recipe.py` before invoking conda-build directly;
 `conda/run-conda-build.sh` does this automatically. Configure and extension builds
 regenerate the inventory themselves. The generators read `type`, direct native `use` dependencies and `conda` policy
-from `module.yml` (or `plugin.yml`), source `__PLUMED_HAS_*` guards and module license files.
+from `module.yml`, source `__PLUMED_HAS_*` guards and module license files.
 Install the metadata tools with `python -m pip install -r extensions/requirements.txt`. See the complete
 [configuration reference](../conda/module-options.md) for build tools, supported
 platforms, variants, flags, feature policy and tests:
@@ -156,16 +264,14 @@ Use explicit `spec`/`selector` mappings for conditional requirements. These file
 are manually curated inputs and are never overwritten by the
 generators. They declare package policy;
 compiler probes only decide which feature macros and native links to enable.
-The base recipe is generated from `conda/plumed/meta.yaml.in` and the requirements
-of `always` and `default-on` modules, including their native `USE` closure.
-Platform selectors and explicit version/build constraints are retained; requirements
-from default-off modules stay in their own outputs.
-The extension recipe selects all default-off modules and opted-in empty compatibility
-packages for modules supplied by the kernel. DRR declares Boost;
-Fourier declares non-MPI FFTW; `isdb-pytorch` (EMMIVOX), PyTorch and metatomic declare CPU LibTorch and
-native metatomic/metatensor libraries; TTsketch builds against non-MPI HDF5 but permits ABI-compatible MPI variants
-at runtime, while its
-unavailable ITensor dependency does not exclude it. KEnRef is also retained.
+The base recipe is generated from `conda/plumed/meta.yaml.in` and the
+requirements of modules placed in the kernel. The package layout follows the
+shared placement declarations and their hard dependencies. Separate outputs
+preserve their own platform selectors and version/build constraints. DRR
+declares Boost, Fourier declares non-MPI FFTW, and `isdb-pytorch` (EMMIVOX),
+PyTorch and metatomic declare CPU LibTorch and their other native libraries.
+The recipes omit TT-Sketch and KEnRef while their dependencies are unavailable
+as Conda packages.
 Each package gets the license and notices from its own module directory, with
 the root license used only when a module has no notice.
 
@@ -176,15 +282,14 @@ features, native libraries and direct hard module dependencies. The full report
 is `_extensions/native-dependencies.json`. No shortcut dependencies are inferred.
 
 `isdb` stays enabled in the default kernel without LibTorch. Its Torch-dependent
-EMMIVOX action lives in the default-off `isdb-pytorch` module, installed with
+EMMIVOX action lives in the separate `isdb-pytorch` module, installed with
 `conda install plumed-ext-isdb-pytorch`. It can also be enabled in a source build
 with `./configure --enable-modules=reset:+isdb-pytorch --enable-libtorch`, or built
 separately with `--enable-extension-modules=isdb-pytorch`. Autoloading,
 `LOAD MODULE=isdb-pytorch` and per-module feature queries follow the same
 contract as other extensions. It does not depend on the PLUMED `pytorch` module.
 
-The three existing plugins use the common registration mechanism and have
-local conda declarations and generated recipes, described below.
+The Python, CUDA and OpenACC modules have their own generated recipes, described below.
 
 ## Installed numerical checks
 
@@ -225,9 +330,9 @@ to build. The module `plumedCommunications`, imported by the user's Python code,
 is part of the library and is registered in `sys.modules` when pycv starts the
 interpreter or runs inside a Python process.
 
-Like other extensions, pycv loads automatically. With `PLUMED_AUTOLOAD=0`, use
-`LOAD MODULE=pycv` in the input or `plumed --load-module=pycv ...` on the command
-line. `plumed modules --has pycv` checks runtime availability.
+Requesting a pycv action loads the installed extension in `AUTO` mode.
+`LOAD MODULE=pycv` and `plumed --load-module=pycv ...` also work.
+`plumed --load-module=pycv modules --has pycv` checks runtime availability.
 
 On macOS the module is linked with `-undefined dynamic_lookup`, and the build
 installs a private `libplumed-ext-pycv-python.dylib` dependency that links
@@ -265,9 +370,9 @@ version/build and the shared CUDA runtime. The kernel has no CUDA compiler or
 runtime dependency. Compiler tools and CCCL headers are build requirements only.
 Up to PLUMED 2.10 these actions were in the `cudaCoord` plugin.
 
-The module autoloads as `gpu_cuda_hip`. With autoloading disabled use
-`LOAD MODULE=gpu_cuda_hip` or `plumed --load-module=gpu_cuda_hip ...`.
-The loader rejects multiple variants exposed through `PLUMED_PLUGIN_PATH`,
+Requesting a CUDA/HIP action loads the installed extension in `AUTO` mode.
+`LOAD MODULE=gpu_cuda_hip` and `plumed --load-module=gpu_cuda_hip ...` also work.
+The loader rejects multiple variants exposed through `PLUMED_MODULE_PATH`,
 including variants outside the active conda prefix.
 
 Package tests without a GPU verify native loading, both action registrations,
@@ -288,19 +393,57 @@ stops with an error); `python extensions/tests/gpu_voronoi.py --prefix
 "$CONDA_PREFIX" --cuda-version 12.9 --gpu` compares the GPU with the CPU on a GPU,
 and also needs `plumed-ext-gpu-cuda-hip` (for `plumed cuda-devices`).
 
-### OpenACC parallel task manager plugin
+### Modules compiled with nvc++ (`toolchain: openacc`)
 
-`plumed-ext-openacc-ptm` is built against the exact main kernel with an external
-NVHPC SDK. The initial recipe targets Linux x86-64 with NVHPC 25.11/CUDA 13.0.
-It produces one library containing NVIDIA GPU and serial-host targets, with
-machine code for multiple GPU architectures. These are runtime choices within
-one package, not alternative device-specific packages. AMD and Apple GPUs are
-not supported by this compiler backend.
+The modules with `toolchain: openacc` (always with `placement: extension`) are
+compiled and linked by nvc++ of the NVIDIA HPC SDK, against a base built by
+another C++ compiler (e.g. GCC): mixing objects of the two compilers in one library
+would mean two OpenMP runtimes. `NVCXX` is the compiler (default `nvc++`, not an
+MPI wrapper: with an MPI base the MPI wrapper of the base is used, calling
+`NVCXX`). `ACCTARGET` lists the OpenACC targets (default `gpu`; `host` runs the
+kernels serially on the CPU, without a GPU, as the CI does; `gpu,host` builds
+both in one library). `NVCXXFLAGS` is added to every compile and link (e.g.
+`-gpu=ccall,cuda13.0`). The compiler flags of the base are used without
+`-fno-gnu-unique`, `-Wno-unknown-pragmas`, `-fconcepts` and the OpenMP flags.
+The library is linked with `-acc -static-nvidia` (the NVIDIA runtime stays
+private to the library), `-z nodelete` and `-Bsymbolic`. The registration declares
+the variant `nvhpc<version>_cuda<version>` (the CUDA version when it is chosen
+with `-gpu=...,cudaX.Y`, otherwise `nvhpc<version>`; `nvhpc<version>_host`
+without the gpu target), and the library exports the feature `openacc`.
+Building these modules needs Python 3.8 or later, as every extension.
 
-The native module name is `openacc_ptm`. It autoloads normally, or can be loaded
-with `LOAD MODULE=openacc_ptm` / `plumed --load-module=openacc_ptm ...` when
-`PLUMED_AUTOLOAD=0`. `plumed modules --has openacc_ptm` checks availability and
-`plumed modules --has-feature openacc` checks the visible compiled feature.
+```sh
+ACCTARGET=gpu ./configure --with-extension-base=/path/to/base \
+  --enable-extension-modules=gpu_openacc --prefix=/path/to/extensions
+make
+make install
+```
+
+The core sources listed in `recompile` in the `module.yml` (e.g. `tools/Pbc.cpp`)
+are compiled again by nvc++ into the module library, which needs the device code
+of the functions they define. The kernel keeps its own copies; `-Bsymbolic` makes
+the module always call its own ones, and the build stops if the library has a
+dynamic relocation against one of them.
+
+### OpenACC module
+
+`plumed-ext-gpu-openacc` (module `gpu_openacc`, `toolchain: openacc`) is built
+against the exact main kernel with an external NVHPC SDK, through the extension
+route above (`conda/plumed-gpu-openacc/build.sh`). The initial recipe targets
+Linux x86-64 with NVHPC 25.11/CUDA 13.0. It produces one library containing
+NVIDIA GPU and serial-host targets (`ACCTARGET=gpu,host`), with machine code for
+multiple GPU architectures. These are runtime choices within one package, not
+alternative device-specific packages. AMD and Apple GPUs are not supported by
+this compiler backend. The module needs `symfunc`, which is not in the main
+kernel: PLUMED resolves a separately installed symfunc when that layout is used.
+The Conda kernel already includes symfunc.
+Before PLUMED 2.11 was released these actions were in the `openaccPTM`
+plugin (package `plumed-ext-openacc-ptm`, never released).
+
+In `AUTO` mode, `USEGPU` loads the installed extension when the shortcut
+requests an OpenACC action. You can also use `LOAD MODULE=gpu_openacc`
+or `plumed --load-module=gpu_openacc ...`.
+`plumed --load-module=gpu_openacc modules --has-feature openacc` checks the compiled feature.
 
 Select the execution target with `NVCOMPILER_ACC_DEVICE_TYPE=HOST` or `NVIDIA`.
 The recipe statically links the NVIDIA runtime, includes its license notices,
@@ -317,7 +460,7 @@ bash conda/fetch-nvhpc.sh 25.11 /path/to/private-sdk
 export NVHPC_HOME=/path/to/private-sdk/opt/nvidia/hpc_sdk
 export VERSION=2.11.0dev0
 python extensions/conda_recipe.py
-conda-build -c local -c conda-forge conda/plumed-openacc
+conda-build -c local -c conda-forge conda/plumed-gpu-openacc
 ```
 
 The fetch helper downloads the official SDK, verifies its published SHA256 and
@@ -330,12 +473,12 @@ multi-target binary with host execution, testing both autoload and explicit
 loading. To require GPU execution of those same comparisons, run:
 
 ```sh
-python extensions/tests/openacc.py --prefix "$CONDA_PREFIX" --device nvidia
+python extensions/tests/gpu_openacc.py --prefix "$CONDA_PREFIX" --device nvidia
 ```
 
 GPU mode requires `nvidia-smi` and checks NVIDIA runtime kernel-launch messages,
 so CPU fallback cannot count as a GPU test. Host results do not validate device
-code or transfers. `bash conda/run-openacc-test.sh` separately checks fresh
+code or transfers. `bash conda/run-gpu-openacc-test.sh` separately checks fresh
 installation/removal, absence of runtime compiler dependencies, and unchanged
 main kernel bytes.
 
@@ -345,18 +488,16 @@ Set `conda: {dummy_package: true}` in a kernel-built module's `module.yml` to re
 its historical `plumed-ext-<name>` package as an empty compatibility output.
 The generated package pins the exact main kernel and installs no module library
 or registration. Its test requires the module in the static kernel config.
-OPES uses this setting so existing `plumed-ext-opes` installations can upgrade
-when OPES is supplied by the main package. No shortcut dependencies are added.
 
 ### Per-module build features and regression prerequisites
 
-`plumed modules --module drr --has-feature boost_serialization -q` tests a
+`plumed --load-module=drr modules --module drr --has-feature boost_serialization -q` tests a
 feature in DRR's build. Kernel-built modules report the kernel feature vector;
 separate modules report their own final enabled compile-time features. Features
 from other modules or dependencies are not unioned into a scoped query. Without
 `--module`, the existing aggregate inquiry remains available. `--module NAME
 --list` lists that visible module's enabled features. Queries do not activate a
-module: use normal autoloading or pre-query `--load-module=NAME` when needed.
+module: pass `--load-module=NAME` before the query.
 
 Regression configs declare `plumed_needs="drr:boost_serialization"`.
 The runner
@@ -382,9 +523,6 @@ action. C++ LOAD cache filenames include the kernel build ID; direct mklib -n
 also records kernel identity, compiler/link flags and the compiler helper content. Existing atomic publication
 and simultaneous-builder handling are retained.
 
-The Linux/ELF `metatomic` extension is an unloadability exception when native
-metatomic support is enabled: it is linked with `NODELETE` because PyTorch's
-static custom-class registry can outlive the last PLUMED object. Loading this
-extension, including by autoload, retains its native dependencies and the linked
-kernel until process exit. Owned handles are still closed normally. See the
-metatomic module documentation for this external registration-lifetime workaround.
+LibTorch's static registry can outlive the last PLUMED object. The
+[metatomic module](../src/metatomic/module.md) keeps the native library
+that owns those callbacks mapped while PLUMED closes its extension and kernel.

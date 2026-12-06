@@ -14,16 +14,20 @@ covered by the [MPI wrapper documentation](../src/mpiwrap/README.md).
 | `py-plumed` | Python wrapper, depending on the same `plumed` | None |
 | `plumed-mklib` | Runtime C++ compiler and compilation scripts for the exact kernel | None |
 
-`plumed` retains its name; there is no `plumed-kernel` package or `nompi`
-add-on. It is built once per platform, explicitly disabling native MPI and
-using the non-MPI FFTW variant. Adding/removing an extension must not replace
-its kernel. Optional source modules are delivered as `plumed-ext-<module>` packages,
-without an MPI variant dimension. See [extension builds and loading](../extensions/README.md).
+`plumed` includes modules whose native dependencies are already part of the
+base, including VES, OPES and symfunc. It is built once per platform, with the
+embedded thread-MPI backend. Modules that need an additional library use
+`plumed-ext-<module>` packages, with no MPI variant dimension. For example,
+DRR owns Boost.Serialization, Fourier owns FFTW, and `plumed-ext-isdb-pytorch`
+supplies EMMIVOX and owns its LibTorch requirement. ISDB remains in the kernel.
+The base builds private copies of zlib, HDF5 and Chemfiles into the shared
+kernel. The recipes use the same Chemfiles version across platforms, including
+Linux aarch64.
 
-The base recipe inherits native requirements from the `module.yml`/`plugin.yml` declarations
-of modules enabled by default. ISDB remains in the kernel without LibTorch;
-its Torch-dependent `EMMIVOX` action is supplied by `plumed-ext-isdb-pytorch`.
-That optional module owns its LibTorch requirement and build feature report.
+By default, requesting an action or command loads its installed extension. Use
+`LOAD MODULE=<module>` in an input or `plumed --load-module=<module> ...`
+on the command line for explicit loading. See
+[extension builds and loading](../extensions/README.md).
 
 Both MPI variants depend on the matching PLUMED version, use the installed
 `Plumed.h`/standard main via `plumed mkmpi`, and install only:
@@ -73,12 +77,12 @@ make -C conda test
 ```
 
 The build script generates the inventory and recipes, builds `plumed` once,
-then builds matching Python/tooling, optional module, MPI provider and
-plugin variants, including opted-in empty compatibility packages. Module-local `module.yml`/`plugin.yml` files declare
+then builds matching Python/tooling, optional module (including the Python, CUDA
+and OpenACC ones) and MPI provider variants, including opted-in empty compatibility packages. Module-local `module.yml` files declare
 native conda requirements, variants, build options and tests; see the complete
 [YAML option reference](module-options.md). Licenses come from module license files. Optional
 libraries that are unavailable do not exclude modules during this proof of concept.
-The base requirements are inherited from the `module.yml`/`plugin.yml` files of the default
+The base requirements are inherited from the `module.yml` files of the default
 modules and their hard dependencies. LibTorch is supplied only by optional
 outputs, including `plumed-ext-isdb-pytorch` for EMMIVOX.
 To invoke conda-build directly on any recipe, first run
@@ -116,17 +120,9 @@ before compiling; `PLUMED_MKLIB_CXX` can override the compiler while preserving
 the kernel ABI flags. Cache entries include the kernel build ID and compiler
 flags, so a same-version kernel rebuild invalidates old compiled code.
 
-For code calling an optional module API, install that module and explicitly
-link its library, for example:
-
-```sh
-conda install -c CHANNEL plumed-mklib plumed-ext-ves
-export PLUMED_MKLIB_LDFLAGS="$CONDA_PREFIX/lib/libplumed-ext-ves.so"
-plumed mklib action.cpp
-```
-
-Use `.dylib` on macOS. The native dependency loads VES code; action visibility
-still follows the loader rules described in the extension documentation.
+For code calling an API supplied by a separate extension, link that extension's
+library using `PLUMED_MKLIB_LDFLAGS`. APIs supplied by the kernel, including VES,
+are available through the normal `plumed mklib` link.
 
 ## GPU validation and distribution handoff
 
@@ -137,7 +133,7 @@ After merging and completing a manual test publication, open the
 **Run all**. It installs from `plumed/label/test` (optionally a requested dated
 version), reads the kernel's installed `conda-source.json`, and downloads the
 exact matching source revision for its fixtures and test harness. GPU alternatives
-come from that revision's module `module.yml`/`plugin.yml` files. No laptop upload, GitHub token,
+come from that revision's module `module.yml` files. No laptop upload, GitHub token,
 expiring CI artifact link or manually refreshed version list is needed.
 
 The notebook bootstraps the current official Miniforge release with checksum
@@ -156,7 +152,7 @@ The notebook needs a user-owned GPU session; CPU CI checks orchestration using
 stubs and does not establish GPU numerical correctness.
 
 Generated recipes/catalogs are build products. Curate module requirements and
-compatibility-package choices in their `module.yml`/`plugin.yml` files, regenerate with
+compatibility-package choices in their `module.yml` files, regenerate with
 `python extensions/conda_recipe.py`, and build the main package before its
 outputs. Publish the exact base and dependent outputs together. The current
 prototype is available as local/fork CI artifacts; public channel/feedstock
@@ -172,8 +168,7 @@ requires the matching local archive and `CONDA_BLD_PATH`/`VERSION` settings.
 
 ## Dated test-channel publication
 
-After this workflow is merged onto the default branch, open the repository's
-**Actions** tab, select **Publish Conda test packages** in the left sidebar,
+Open the repository's **Actions** tab and select **Publish Conda test packages** in the left sidebar,
 click **Run workflow**, select **Branch: master**, then click the green
 **Run workflow** button. You need permission to run Actions, available Linux
 and macOS hosted runners, and the existing repository secret

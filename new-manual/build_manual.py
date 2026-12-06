@@ -38,7 +38,7 @@ def cd(newdir):
         os.chdir(prevdir)
 
 
-def getActionDocumentation(actionFile: str, syntax: dict) -> tuple[dict, dict]:
+def getActionDocumentation(actionFile: str, syntax: dict) -> tuple[dict, dict, str]:
     docs = {}
     tags = {}
     with open(actionFile, "r") as f:
@@ -77,7 +77,7 @@ def getActionDocumentation(actionFile: str, syntax: dict) -> tuple[dict, dict]:
                     tags[actioname] = taglist
             elif indocs and "/*" not in line and "*/" not in line:
                 founddocs += line + "\n"
-    return docs, tags
+    return docs, tags, Path(actionFile).parent.name
 
 
 def getActionDocumentationFromPlumed(syntax):
@@ -94,9 +94,15 @@ def getActionDocumentationFromPlumed(syntax):
     else:
         with Pool(cpu_count()) as pool:
             actionpages = pool.map(run_action_page, files)
-    for doclist, taglist in actionpages:
+    for doclist, taglist, module in actionpages:
         docs.update(doclist)
         tags.update(taglist)
+        # Runtime metadata marks dynamically loaded actions as external.
+        # The manual has their source files and can link to the source module.
+        for name in doclist:
+            entry = syntax.get(name, syntax["cltools"].get(name, {}))
+            if entry.get("module") == "external":
+                entry["module"] = module
     return docs, tags
 
 
@@ -307,9 +313,8 @@ a list of the modules that are available within PLUMED [here](modules.md) or you
 Each module contains implementations of a number of [actions](actions.md), [shortcuts](shortcuts.md) and [command line tools](module_cltools.md). 
 You can find a list of all the commands that you can use in a PLUMED input file [here](actionlist.md) and descriptions of some of the tools you can use these commands with [here](module_cltools.md).
 
-Please also note that some developers prefer not to include their codes in PLUMED.  To use functionality that has been written by these developed you can use the [LOAD](LOAD.md) command.
-There are also some features that are released within PLUMED as plugins. You can read about these plugins by scrolling to the bottom of [this page](modules.md). The code within these 
-plugins is compiled separately to PLUMED. The dynamic library that results compilatiing a plugin can then be loaded at runtime using the [LOAD](LOAD.md) command.   
+Please also note that some developers prefer not to include their codes in PLUMED.  To use functionality that has been written by these developers you can use the [LOAD](LOAD.md) command.
+Some modules, e.g. the ones that run on GPUs, are compiled with other compilers and are often built separately from the PLUMED kernel, as described at the bottom of [this page](modules.md).
 
 You can find instructions for installing PLUMED [here](https://www.plumed-tutorials.org/lessons/20/001/data/NAVIGATION.html).
 
@@ -384,6 +389,7 @@ Actions implemented in PLUMED Version {version}
 -----------------------------------------------
 
 The [actions](actions.md) that can be used within a PLUMED input file are listed below.
+If an action is supplied by a separate module, see [how to check and load it](modules.md#using-actions-from-a-module).
 
 """
     af.write(content)
@@ -401,45 +407,65 @@ def printModuleListPage(mf, version, tabledata):
 Modules that make up PLUMED Version {version}
 ---------------------------------------------
        
-The functionality in PLUMED is split up between a collection of modules.  Each of these modules contains a collection of
-[actions](actions.md), [shortcuts](shortcuts.md) and [command line tools](module_cltools.md).  Some of these modules must be present
-every time PLUMED is compiled, others are not essential but are still compiled by default unless you explicitly tell PLUMED not to compile by using:
-          
-```bash
-./configure --enable-modules=-module-name
-```
-   
-The remainder of the modules are not compiled unless you explicitly request PLUMED to include that module in your compilation by using the command:
-   
-```bash
-./configure --enable-modules=+module-name
-```
+PLUMED modules supply [actions](actions.md), [shortcuts](shortcuts.md) and
+[command-line tools](module_cltools.md). Most modules are built by default.
+Configure skips modules whose required libraries or toolchains are unavailable.
+Some modules are built and installed as separate shared libraries.
 
-To enable or disable multiple modules one should provide them as a : separated list. Notice that `+modulename` and `modulename` both activate the module, whereas
-`-modulename` deactivates it. E.g.
+## Using actions from a module
+
+Find the module name on the action's page. Check whether it is built into your
+installation, for example:
 
 ```bash
-./configure --enable-modules=+adjmat:-ves
+plumed config module fourier
 ```
 
-will disable the ves module and enable the adjmat module. The : can be omitted when you use + and -. The following command can
-be used in place of the previous one:
+If it is separate, check that it is installed and can be loaded by this PLUMED:
 
 ```bash
-./configure --enable-modules=+adjmat-ves
+plumed --load-module=fourier modules --has fourier
 ```
 
-If you repeat the `--enable-modules` keyword only the last instance will be used. Thus `./configure --enable-modules=adjmat --enable-modules=-ves` will _not_ do what you expect!
+If this check fails, install the matching extension or ask your HPC site to
+expose its environment module. With Conda, the Fourier package is
+`plumed-ext-fourier`. Once the check succeeds, put this line before the first
+action that uses Fourier:
+
+```plumed
+LOAD MODULE=fourier
+```
+
+## Choosing modules for a source build
+
+Plain `./configure` starts with the default selection. With
+`./configure --enable-modules=+pycv`, the other defaults still apply and pycv
+must build successfully. An unavailable requirement for pycv is an error.
+KEnRef, for example, is still probed and enabled if its library is usable.
+
+Combine requests in a single colon-separated expression. To require pycv
+and skip KEnRef while keeping the other defaults, use:
+
+```bash
+./configure --enable-modules=+pycv:-kenref
+```
+
+Use `--enable-modules=none:+pycv` for the always-enabled modules, pycv,
+and its required modules. A bare module name has the same effect as a
+name prefixed with `+`. If you repeat `--enable-modules`, configure uses
+the last occurrence.
 
 Module overrides are stored in the `PLUMED_MODULE_ENABLED` and `PLUMED_MODULE_DISABLED` variables in the
 generated `Makefile.conf`. Modules in neither list follow their current
-`module.yml` default. Newly added modules therefore follow their defaults without
-running configure again. Legacy `.on` and `.off` files are ignored. Reconfigure
-if a source update adds dependencies that are not satisfied by the saved settings.
+`module.yml` default. Rerun configure when you add a module that requires
+automatic dependency checks, or when a source update changes its dependencies.
+Legacy `.on` and `.off` files are ignored.
 
 There are also some shortcuts available:
 
-- `./configure --enable-modules=all` can be used to enable all optional modules. This includes the maximum number of features in PLUMED, including modules that might not be properly functional.
+- `./configure --enable-modules=all` also considers modules declared `default-off`.
+  The current tree has none, so `all` and plain configure select the same modules.
+  Both selections skip modules with unavailable requirements and use local dependencies.
 - `./configure --enable-modules=none` or `./configure --disable-modules` can be used to disable all optional modules. This produces a minimal PLUMED which can be used as a library but which has no command line tools and no collective variables or biasing methods.
 - `./configure --enable-modules=reset` or `./configure --enable-modules` can be used to enable the default modules.
 
@@ -448,7 +474,7 @@ The two kinds of syntax can be combined and, for example, `./configure --enable-
 Required modules listed in each module's `module.yml` are enabled automatically,
 including transitive dependencies. Configure prints a warning for each module it
 adds. For example, `--enable-modules=none:ves` also enables `bias` and `cltools`.
-An explicit exclusion is an error if an enabled module requires it:
+An explicit exclusion is an error if a named request requires it:
 `--enable-modules=none:ves:-bias` fails and reports the dependency chain.
 Selections are processed in order: a later `+bias` cancels an earlier `-bias`,
 and `all`, `none`, or `reset` replaces the selection and clears earlier explicit
@@ -466,35 +492,50 @@ separate from the native dependencies in the table. They do not create package d
 
 ## Separately installed modules
 
-Optional modules can also be built as separate libraries against an installed PLUMED base. Use the same PLUMED source version and a compatible compiler:
+Modules that need additional libraries or runtimes are placed in separate
+libraries by default. Set `--with-module-placement=fourier=kernel` at configure time to put
+Fourier in the kernel, or use `NAME=extension` to request separate placement
+for another module.
+
+To build a separate library against an existing installation, use the same
+source version and a compatible compiler:
 
 ```bash
-./configure --with-extension-base=/path/to/base --enable-extension-modules=ves:pamm --prefix=/path/to/extensions
+./configure --with-extension-base=/path/to/base --enable-extension-modules=fourier --prefix=/path/to/extensions
 make
 make install
 ```
 
-This builds VES, PAMM and any native dependencies that are missing from the base, including adjmat. It does not rebuild the kernel.
-The libraries must match the exact base version and build. Distributions can provide them as packages such as `plumed-ext-ves`.
-Their package dependencies include the native module dependencies from `use:`, but not shortcut requirements.
+Run `make` in the environment with the compiler and Python available.
+Once it succeeds, `make install` copies the prepared files. Use
+`sudo make install` when the configured prefix requires administrator access.
 
-Installed modules are loaded automatically from `lib/plumed/plugins` beside the loaded kernel. Set `PLUMED_PLUGIN_PATH` to a colon-separated list of additional
-registration directories when libraries are installed in separate prefixes, as with HPC environment modules. Include the directories of their native dependencies too.
+The extension must match the exact kernel build. PLUMED finds registrations
+under `lib/plumed/plugins` beside the loaded kernel. If the extension uses a
+different prefix, add its registration directory to `PLUMED_MODULE_PATH`.
+Use the same path mechanism for separate native dependencies.
 
-Set `PLUMED_AUTOLOAD=0` before starting PLUMED to disable automatic loading. A module can still be loaded explicitly with [LOAD](LOAD.md):
+By default (`PLUMED_AUTOLOAD=AUTO`), requesting an action or command from a PLUMED source
+module loads its installed extension and hard dependencies. To activate
+an extension explicitly, use [LOAD](LOAD.md) in the input or pass
+`--load-module=fourier` before a command such as `driver`. Use
+`PLUMED_AUTOLOAD=0` for explicit loading or `PLUMED_AUTOLOAD=1` to load all
+installed extensions at startup. `plumed modules --list` lists the built-in
+and currently loaded modules.
 
-````
-LOAD MODULE=ves
-````
 
-or for a command-line invocation:
+## Modules compiled with other compilers
 
-```bash
-PLUMED_AUTOLOAD=0 plumed --load-module=ves driver --plumed plumed.dat --noatoms
-```
+The `toolchain:` field of `module.yml` marks the modules that are compiled by another compiler, or for one Python version. Native configure checks the toolchain for automatically selected modules.
+Use their names for a separate build against an installed base. The CMake build
+and the Python wheels omit these modules.
 
-Explicit loading makes the requested module and its native dependencies available to that PLUMED object or command-line invocation. Other objects keep their own module selection.
-Use `plumed modules --list` to list runtime modules and `plumed modules --has ves` to check their presence (exit status 0 when available, 1 otherwise).
+- `toolchain: cuda` ([gpu_cuda_hip](module_gpu_cuda_hip.md), [gpu_voronoi](module_gpu_voronoi.md)): CUDA sources compiled by nvcc, or by hipcc with `--enable-hip`, on Linux.
+  They are built separately by default and support an explicit kernel placement.
+- `toolchain: openacc` ([gpu_openacc](module_gpu_openacc.md)): compiled by nvc++ of the NVIDIA HPC SDK, on Linux, and only built separately against a base compiled by another C++ compiler.
+- `toolchain: python` ([pycv](module_pycv.md)): embeds a Python interpreter, so it is built for one Python version, usually separately (one library for each Python version).
+
+Separate builds need Python 3.8 or later. Which of these modules are available in each kind of installation is summarized in the file `PLATFORMS.md` of the PLUMED sources.
 `plumed modules --has-feature libtorch` checks native features provided by the base and loaded extensions. Both `plumed config` and the standalone `plumed-config` script describe the static base build; the latter can be used when cross compiling.
 
 The table below lists the modules, their default build setting and their direct native dependencies. The [graph](modulegraph.md) also includes action requirements.
@@ -506,38 +547,6 @@ The table below lists the modules, their default build setting and their direct 
         ["Name", "Description", "Authors", "Type", "Direct native dependencies"],
         tabledata,
     )
-
-
-def printPluginListPage(mf, version, tabledata):
-    content = f"""
-Plugins that you can use with PLUMED Version {version}
-------------------------------------------------------
-
-Further functionality for PLUMED is provided in a series of plugins. These plugins are compiled as dynamic libraries that are separate to the main PLUMED
-dynamic library. You can use the [LOAD](LOAD.md) action to load the contents of one of these plugins at runtime using an input similar to the one shown below:
-
-````
-LOAD FILE=/path/to/myplugin.so
-````
-
-Once the library is loaded you can then use the functionality that is contained within it in your PLUMED input.
-
-Typically, functionality is included in a plugin rather than a module when special compilation options are required to build the associated functionality. For example,
-much of the code that allows you to run PLUMED on GPUs is provided through plugins because additional compilation options are required. The code in these plugins is 
-also more experimental than the code in the modules. This sadly often means that it is tested less frequently.  Consequently, if you do try to use these plugins for production calulculations,
- you are strongly recommended __to run the test suite after compilation__.  To run these test suits you change to the `regtest` directory that will be contained in the plugin directory.  Once in that 
-directory you then simply type:
-
-```bash
-make
-``` 
-
-The tests will then run and any errors are reported. 
-
-The plugins that you can use with PLUMED are listed below: 
-"""
-    mf.write(content)
-    printDataTable(mf, ["Name", "Description", "Authors"], tabledata)
 
 
 def addSpecialGroupsToPage(file, groups):
@@ -616,12 +625,9 @@ PLUMED Version {version}
 PLUMED is a composed of a modules that contain a variety of different functionalities but that share a common basic syntax. You can find 
 all the modules that are available within PLUMED in the following graph. The graph also shows the interdependencies between the various modules. 
 If you click on the modules in the graph module-specific information will open.  The colors of the nodes in the graph below indicate whether the module
-is always compiled (blue), on by default (green) or off by default (red).  If you need a feature from a module that is by default off you need to explicitly tell
-PLUMED to include it during the configure stage by using:
-
-```bash
-./configure --enable-modules=+module-name
-```
+is always compiled, selected by default, or off by default. See
+[using actions from a module](modules.md#using-actions-from-a-module) to find and
+load separate modules.
 
 Each module contains implementations of a number of [actions](actions.md). You can find a list of all the actions implemented in in PLUMED [here](actionlist.md).
 
@@ -739,18 +745,6 @@ def getModuleDictionary(modname):
         "name": modname,
         "authors": "authors",
         "description": "Information about the module",
-        "dois": [],
-    }
-
-
-def getPluginDictionary(plugname):
-    if os.path.exists("../../plugins/" + plugname + "/plugin.yml"):
-        plugdict = read_metadata("../../plugins/" + plugname + "/plugin.yml")
-        return plugdict
-    return {
-        "name": plugname,
-        "authors": "authors",
-        "description": "Information about the plugin",
         "dois": [],
     }
 
@@ -937,10 +931,10 @@ def createModulePage(
                 f.write("- [" + ref + "](" + ref_url + ")\n")
 
 
-def createPluginPage(
+def createUncompiledModulePage(
     version,
-    plugname,
-    plug_dict,
+    modname,
+    mod_dict,
     neggs,
     nlessons,
     tutorial_searchterm,
@@ -948,22 +942,19 @@ def createPluginPage(
     plumedtags,
     tagdictionary,
     broken_inputs,
-    kind="plugin",
-    docfile=None,
+    docfile,
 ):
-    # kind="module": the page of a module that is not in the build of the manual,
-    # made from its module.md (docfile) as the page of a plugin is made from its README
-    if docfile is None:
-        docfile = "../../plugins/" + plugname + "/README.md"
-    with open(kind + "_" + plugname + ".md", "w") as f:
-        f.write("# [" + kind.capitalize() + "](modules.md): " + plugname + "\n\n")
+    # the page of a module that is not in the build of the manual (e.g. toolchain: cuda),
+    # made from its module.md (docfile) alone
+    with open("module_" + modname + ".md", "w") as f:
+        f.write("# [Module](modules.md): " + modname + "\n\n")
         f.write("| Description    | Usage |\n")
         f.write("|:--------|:--------:|\n")
         f.write(
             "| "
-            + plug_dict["description"]
+            + mod_dict["description"]
             + "\n __Authors:__ "
-            + plug_dict["authors"]
+            + mod_dict["authors"]
             + " | "
         )
         if nlessons > 0:
@@ -989,7 +980,7 @@ def createPluginPage(
                 + " eggs](https://img.shields.io/badge/nest-"
                 + str(neggs)
                 + "-green.svg)](https://www.plumed-nest.org/browse.html?module="
-                + plugname
+                + modname
                 + ")"
             )
         else:
@@ -1006,7 +997,7 @@ def createPluginPage(
             actions = set()
             _, nf = processMarkdownString(
                 docs,
-                kind + "s_" + plugname + ".md",
+                "module_" + modname + ".md",
                 (PLUMED,),
                 (version,),
                 actions,
@@ -1017,7 +1008,7 @@ def createPluginPage(
             if nf[0] > 0:
                 broken_inputs.append(
                     [
-                        '<a href="../plugins_' + plugname + '">' + plugname + "</a>",
+                        '<a href="../module_' + modname + '">' + modname + "</a>",
                         str(nf[0]),
                     ]
                 )
@@ -1057,7 +1048,7 @@ def createCLToolPage(
     with open("docs/" + tool + ".md", "w") as f:
         f.write("# [Command line tool](module_cltools.md): " + tool + "\n\n")
         f.write(
-            "| [**Module**](modules.md) | [**"
+            "| [**Module**](modules.md#using-actions-from-a-module) | [**"
             + value["module"]
             + "**](module_"
             + value["module"]
@@ -1152,7 +1143,7 @@ def createActionPage(version, action, value, plumeddocs, neggs, nlessons):
             f.write("# [Action](actions.md): " + action + "\n\n")
 
         f.write(
-            "| [**Module**](modules.md) | [**"
+            "| [**Module**](modules.md#using-actions-from-a-module) | [**"
             + value["module"]
             + "**](module_"
             + value["module"]
@@ -1808,7 +1799,7 @@ if (
                     formatModuleRequirements(module, modules),
                 ]
             )
-            createPluginPage(
+            createUncompiledModulePage(
                 version,
                 module,
                 mod_dict,
@@ -1819,46 +1810,12 @@ if (
                 plumedtags,
                 tagdictionary,
                 broken_inputs,
-                kind="module",
                 docfile="../../src/" + module + "/module.md",
-            )
-
-    # And create a page for each plugin
-    plugintabledata = []
-    for plugin in os.listdir("../plugins/"):
-        if not os.path.isdir("../plugins/" + plugin):
-            continue
-        plink = '<a href="../plugin_' + plugin + '">' + plugin + "</a>"
-        print("Building plugin page", plugin)
-        with cd("docs"):
-            plug_dict = getPluginDictionary(plugin)
-
-            plugintabledata.append(
-                [plink, plug_dict["description"], plug_dict["authors"]]
-            )
-            createPluginPage(
-                version,
-                plugin,
-                plug_dict,
-                0,
-                int(plug_dict["nlessons"]),
-                plug_dict["searchterm"],
-                plumed_syntax,
-                plumedtags,
-                tagdictionary,
-                broken_inputs,
-            )
-        if not os.path.exists(
-            "../plugins/" + plugin + "/README.md"
-        ) or not os.path.exists("../plugins/" + plugin + "/plugin.yml"):
-            nodocs.append(
-                ['<a href="../plugin_' + plugin + '">' + plugin + "</a>", "plugin"]
             )
 
     # And the page with the list of modules
     with open("docs/modules.md", "w+") as module_file:
         printModuleListPage(module_file, version, moduletabledata)
-        printPluginListPage(module_file, version, plugintabledata)
     # Create the graph that shows all the modules
     createModuleGraph(version, plumed_syntax)
 

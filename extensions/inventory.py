@@ -6,37 +6,38 @@ import re
 from pathlib import Path
 
 from conda_policy import read_policy, validate_backend
-from metadata import check_obsolete, header_field, read_metadata
+from metadata import (
+    check_obsolete,
+    header_field,
+    kernel_modules,
+    read_header,
+    read_metadata,
+)
 
 ROOT = Path(__file__).resolve().parent.parent
 
 
-def default_modules(modules):
-    """Default kernel modules, including their hard native USE dependencies."""
-    selected = set()
-
-    def visit(name):
-        # Generated configuration support is a native USE target, not a module.
-        if name == "config":
-            return
-        if name in selected:
-            return
-        if name not in modules:
-            raise ValueError(f"Unknown native module dependency: {name}")
-        selected.add(name)
-        for dependency in modules[name]["source_use"]:
-            visit(dependency)
-
-    for name, module in modules.items():
-        if module["type"] in ("always", "default-on"):
-            visit(name)
-    return sorted(selected)
+def package_extensions(modules):
+    """Extension outputs allowed by the package layout and release policy."""
+    external = modules.keys() - set(kernel_modules(modules))
+    available = {
+        name for name in external if modules[name]["conda"].get("publish", True)
+    }
+    while True:
+        removed = {
+            name
+            for name in available
+            if (external - available).intersection(modules[name]["source_use"])
+        }
+        if not removed:
+            return sorted(available)
+        available.difference_update(removed)
 
 
 def kernel_requirements(modules):
     """Merge declarations without dropping variant constraints or selectors."""
     result = {"build": [], "host": [], "run": []}
-    for name in default_modules(modules):
+    for name in kernel_modules(modules):
         for kind, requirements in result.items():
             for entry in modules[name]["conda"][kind]:
                 if entry not in requirements:
@@ -120,49 +121,72 @@ def feature_guards(directory):
     return evidence
 
 
-def generate_catalog(write=True):
+def recompiled_sources(declaration, metadata):
+    """Core sources that a toolchain openacc module compiles again with nvc++.
+
+    nvc++ needs the device code of the functions that these sources define and
+    that the module calls on the GPU: the module links its own copies (see
+    extensions/build.py), the kernel keeps the ones compiled by the C++ compiler."""
+    sources = metadata.get("recompile", [])
+    if not sources:
+        return []
+    if header_field(metadata, "toolchain") != "openacc" or not isinstance(
+        sources, list
+    ):
+        raise ValueError(
+            f"{declaration}: recompile must be a list, in a module with toolchain openacc"
+        )
+    for source in sources:
+        if (
+            not isinstance(source, str)
+            or not re.fullmatch(r"[a-z][a-z0-9_]*/[A-Za-z0-9_]+\.cpp", source)
+            or not (ROOT / "src" / source).is_file()
+        ):
+            raise ValueError(f"{declaration}: invalid recompile source {source!r}")
+        if source.split("/")[0] not in metadata["use"]:
+            raise ValueError(f"{declaration}: {source} is not in a module of use")
+    return list(sources)
+
+
+def collect_modules(full=False):
     check_obsolete(ROOT / "src")
     modules = {}
     for declaration in sorted((ROOT / "src").glob("*/module.yml")):
         directory = declaration.parent
-        metadata = read_metadata(declaration)
+        metadata = read_metadata(declaration) if full else read_header(declaration)
         modules[directory.name] = {
             "type": metadata["type"],
             "source_use": metadata["use"],
             "toolchain": header_field(metadata, "toolchain"),
             "placement": header_field(metadata, "placement"),
+            "requires": header_field(metadata, "requires"),
             # headers only: not enabled, linked or required (see conda/module-options.md)
             "include": header_field(metadata, "include"),
+            "recompile": recompiled_sources(declaration, metadata),
             "feature_guards": feature_guards(directory),
-            "conda": conda_requirements(directory, metadata),
-            "about": module_license(directory),
         }
-        validate_backend(
-            modules[directory.name]["conda"],
-            (
-                modules[directory.name]["toolchain"]
-                if modules[directory.name]["toolchain"] in ("cuda", "python")
-                else (
-                    "native"
-                    if modules[directory.name]["type"] == "default-off"
-                    else "kernel"
-                )
-            ),
-            directory,
-        )
-    plugins = {}
-    for name, path in {
-        "openacc_ptm": "plugins/openaccPTM",
-    }.items():
-        directory = ROOT / path
-        plugins[name] = {
-            "source": path,
-            "feature_guards": feature_guards(directory / "src"),
-            "conda": conda_requirements(directory),
-            "about": module_license(directory),
-        }
-        validate_backend(plugins[name]["conda"], name, directory)
-    result = {"schema": 2, "modules": modules, "plugins": plugins}
+        if full:
+            modules[directory.name]["conda"] = conda_requirements(directory, metadata)
+            modules[directory.name]["about"] = module_license(directory)
+    return modules
+
+
+def build_modules():
+    """Read the fields a native extension build needs using the standard library."""
+    modules = collect_modules()
+    kernel_modules(modules)
+    return modules
+
+
+def generate_catalog(write=True):
+    modules = collect_modules(full=True)
+    builtin = set(kernel_modules(modules))
+    for name, module in modules.items():
+        backend = module["toolchain"]
+        if backend == "cxx":
+            backend = "kernel" if name in builtin else "native"
+        validate_backend(module["conda"], backend, ROOT / "src" / name)
+    result = {"schema": 3, "modules": modules}
     if write:
         (ROOT / "extensions/catalog.json").write_text(
             json.dumps(result, indent=2, sort_keys=True) + "\n"

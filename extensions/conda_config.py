@@ -92,7 +92,7 @@ def force_use_keys(policy, indent):
 def write_variants(path, policies):
     combined = merge_policies(policies)
     template = path.with_suffix(path.suffix + ".in")
-    text = "# Generated from module.yml/plugin.yml declarations; see conda/module-options.md.\n"
+    text = "# Generated from module.yml declarations; see conda/module-options.md.\n"
     if template.exists():
         keep = True
         for line in template.read_text().splitlines():
@@ -125,8 +125,14 @@ def write_variants(path, policies):
 
 
 def regression_selection(catalog):
+    from inventory import kernel_modules, package_extensions
+
     tests = []
+    builtin = set(kernel_modules(catalog["modules"]))
+    extras = set(package_extensions(catalog["modules"]))
     for name, module in catalog["modules"].items():
+        if name not in builtin and name not in extras:
+            continue
         policy = module["conda"]
         for fixture in policy["test_regtests"]:
             path = Path(fixture)
@@ -134,7 +140,7 @@ def regression_selection(catalog):
                 raise ValueError(f"Invalid conda.tests.regtests path: {fixture}")
             packages = (
                 ["plumed-ext-" + name]
-                if module["type"] == "default-off" or policy["dummy_package"]
+                if name in extras or policy["dummy_package"]
                 else ["plumed"]
             )
             tests.append(
@@ -168,16 +174,15 @@ def build_environment(policy, environment):
 
 def run_build(catalog, module, command, environment=None):
     """Invoke a build backend without evaluating declaration text as shell code."""
-    from inventory import default_modules
+    from inventory import kernel_modules
 
     if module == "kernel":
         policies = [
             catalog["modules"][name]["conda"]
-            for name in default_modules(catalog["modules"])
+            for name in kernel_modules(catalog["modules"])
         ]
     else:
-        item = catalog["plugins"].get(module) or catalog["modules"][module]
-        policies = [item["conda"]]
+        policies = [catalog["modules"][module]["conda"]]
     for policy in policies:
         if not supported(policy):
             raise ValueError(f"{module} is not supported on {target_subdir()}")
@@ -194,6 +199,10 @@ def run_build(catalog, module, command, environment=None):
             for value in policy.get("configure_flags", [])
         ]
         if module == "kernel":
+            # The packaged layout is deterministic even when additional libraries
+            # are visible to the native configure probes.
+            builtin = kernel_modules(catalog["modules"])
+            command.append("--enable-modules=" + ":".join(["none", *builtin]))
             options = re.findall(
                 r"PLUMED_CONFIG_ENABLE\(\[([^]]+)\]",
                 (Path(__file__).resolve().parents[1] / "configure.ac").read_text(),
@@ -211,28 +220,6 @@ def run_build(catalog, module, command, environment=None):
                         )
                     command.append("--" + switch + "-" + features[feature])
     elif backend in ("make", "gmake"):
-        if module in catalog["plugins"]:
-            for key in ("cppflags", "cxxflags", "ldflags"):
-                values = [
-                    Template(value).substitute(env) for value in policy.get(key, [])
-                ]
-                if not values:
-                    continue
-                variable = key.upper()
-                if key == "ldflags":
-                    variable = {
-                        "openacc_ptm": "NVLDSHARED",
-                    }.get(module, variable)
-                addition = shlex.join(values)
-                found = False
-                for index, argument in enumerate(command):
-                    if argument.startswith(variable + "="):
-                        command[index] = argument + " " + addition
-                        found = True
-                        break
-                if not found:
-                    with Path("Makefile.conf").open("a") as handle:
-                        handle.write("\n" + variable + "+=" + addition + "\n")
         command += [
             Template(value).substitute(env) for value in policy.get("make_args", [])
         ]
@@ -240,14 +227,14 @@ def run_build(catalog, module, command, environment=None):
 
 
 def check_features(catalog, module, prefix):
-    from inventory import default_modules
+    from inventory import kernel_modules
 
     items = (
         catalog["modules"]
         if module == "kernel"
-        else {module: catalog["plugins"].get(module) or catalog["modules"][module]}
+        else {module: catalog["modules"][module]}
     )
-    names = default_modules(items) if module == "kernel" else [module]
+    names = kernel_modules(items) if module == "kernel" else [module]
     for name in names:
         policy = items[name]["conda"]
         for field, expected in (("required_features", 0), ("disabled_features", 1)):

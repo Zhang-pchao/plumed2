@@ -4,7 +4,8 @@ atoms to the CENTERS and its analytic derivatives, in double precision, on NVIDI
 CUDA sources are compiled with nvcc for NVIDIA GPUs and with hipcc for AMD GPUs. The actions are in the colvar module,
 and select the backend with their BACKEND keyword:
 
-```plumed
+```text
+LOAD MODULE=gpu_voronoi
 q: VORONOI_COORDINATION CENTERS=1,2 ASSIGNED=3,4 KAPPA=5 REFERENCE=1 POWER=2 BACKEND=CUDA
 PRINT ARG=q FILE=COLVAR
 ```
@@ -17,9 +18,8 @@ more than one MPI rank.
 
 ## Installation
 
-This module is not installed by default, and `--enable-modules=all` does not enable it: it has to be named. On a machine
-with the CUDA toolkit (nvcc), add `--enable-modules=+gpu_voronoi` to the `./configure` command, for AMD GPUs also
-`--enable-hip`:
+Configure selects this module as a separate library when CUDA or HIP is usable.
+Use a named request to require it, and `--enable-hip` to select ROCm explicitly:
 
 ```bash
 ./configure --enable-modules=+gpu_voronoi
@@ -56,7 +56,7 @@ For large VORONOI_DISTANCE groups, one warp per selected center evaluates its pa
 sensitivities, coordinate derivatives and virial. Small groups use the host pair loop. OPES, coordination reductions
 and direct position terms run on the CPU. PLUMED receives the positions
 and returns the forces through host memory, so each step pays for a round trip of the data: for small selections the CPU
-backend can be faster. Choose the backend with matched numerical checks and timings of the actual workload.
+backend can be faster. Choose the backend with matched numerical checks and timings of the actual workload, and see [PLUMED with GPU-resident MD codes](gpu-resident.md) for when a GPU action pays in a run with a GPU-resident MD code.
 
 ## Experimental KSV Entmax15 backend
 

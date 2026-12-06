@@ -58,6 +58,19 @@ Value::Value(ActionWithValue* av,
   setShape( ss );
 }
 
+void Value::zeroAllInputForces() {
+  // one contiguous block per thread, with the thread rule of the copies of the positions and forces
+  const std::size_t n=inputForce.size();
+  const unsigned nt=OpenMP::getGoodNumThreads<double>( nullptr, n );
+  if( nt<=1 ) {
+    std::fill(inputForce.begin(),inputForce.end(),0);
+    return;
+  }
+  OpenMP::parallelFor(nt,nt,[&](std::size_t t) {
+    std::fill(inputForce.begin()+n*t/nt,inputForce.begin()+n*(t+1)/nt,0);
+  });
+}
+
 void Value::clearDerivatives( const bool force, const unsigned nt ) {
   if( !force && (valtype==constant || valtype==average) ) {
     return;
@@ -155,7 +168,7 @@ void Value::setDomain(const std::string& pmin,const std::string& pmax) {
   }
   str_max=pmax;
   if( !Tools::convertNoexcept(str_max,max) ) {
-    action->error("could not convert period string " + str_max + " to read");
+    action->error("could not convert period string " + str_max + " to real");
   }
   setupPeriodicity();
 }
@@ -237,19 +250,6 @@ void Value::push_back( const double& v ) {
   }
 }
 
-std::size_t Value::getIndexInStore( const std::size_t& ival ) const {
-  if( shape.size()==2 && ncols<shape[1] ) {
-    unsigned irow = std::floor( ival / shape[1] ), jcol = ival%shape[1];
-    for(unsigned i=0; i<getRowLength(irow); ++i) {
-      if( getRowIndex(irow,i)==jcol ) {
-        return irow*ncols+i;
-      }
-    }
-    plumed_merror("cannot get store index");
-  }
-  return ival;
-}
-
 bool Value::checkValueIsActiveForMMul(const std::size_t task) const {
   const auto ncol = getRowLength(task);
   const auto base = task * getNumberOfColumns();
@@ -276,13 +276,13 @@ double Value::get(const std::size_t ival, const bool trueind) const {
     plumed_dbg_massert( ival<getNumberOfValues(), "could not get value from " + name );
   }
   if( shape.size()==2 && ncols<shape[1] && trueind ) {
-    const unsigned irow = std::floor( ival / shape[1] );
-    const unsigned jcol = ival%shape[1];
+    const std::size_t irow = ival / shape[1];
+    const std::size_t jcol = ival%shape[1];
     // This is a special treatment for the lower triangular matrices that are used when
     // we do ITRE with COLLECT_FRAMES
     if( ncols==0 ) {
       if( jcol<=irow ) {
-        return data[0.5*irow*(irow+1) + jcol];
+        return data[irow*(irow+1)/2 + jcol];
       }
       return 0.0;
     }
@@ -402,10 +402,6 @@ void Value::copyBookeepingArrayFromArgument( Value* myarg ) {
   inputForce.resize( shape[0]*ncols );
 }
 
-bool Value::ignoreStoredValue(const std::string& c) const {
-  return false;
-}
-
 void Value::setConstant() {
   valtype=constant;
   setShape( shape );
@@ -481,7 +477,7 @@ void Value::convertIndexToindices(const std::size_t& index, std::vector<unsigned
       indices[shape.size()-1]=(kk-indices[shape.size()-2])/shape[shape.size()-2];
     }
   } else if( getRank()==2 ) {
-    indices[0]=std::floor( index/shape[1] );
+    indices[0]=index/shape[1];
     indices[1] = index%shape[1];
   }
 }
@@ -523,10 +519,6 @@ void Value::printForce( OFile& ofile ) const {
       ofile.printField( fname,  getForce(i) );
     }
   }
-}
-
-unsigned Value::getGoodNumThreads( const unsigned& j, const unsigned& k ) const {
-  return OpenMP::getGoodNumThreads( &data[j], (k-j) );
 }
 
 bool Value::calculateOnUpdate() const {
