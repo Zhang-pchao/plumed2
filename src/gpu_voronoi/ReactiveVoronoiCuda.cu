@@ -1042,48 +1042,50 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
       bool local=false;
     };
     const unsigned nt=OpenMP::getNumThreads();
-    const int batchSize=std::min(na,std::max(1,std::min(512,4194304/std::max(1,nc))));
+    constexpr int maxBatchColumns=512;
+    constexpr int targetEntries=4*1024*1024;
+    const int batchSize=std::min(na,std::max(1,std::min(maxBatchColumns,targetEntries/std::max(1,nc))));
     std::vector<Column> rows(batchSize);
     for(int lo=0; lo<na;) {
       const int count=std::min(batchSize,na-lo);
-      for(int k=0; k<count; ++k) {
-        auto& row=rows[k];
+      for(int column=0; column<count; ++column) {
+        auto& row=rows[column];
         row.error=nullptr;
         auto& candidates=row.candidates;
         candidates.clear();
-        const int a=lo+k;
+        const int a=lo+column;
         try {
-            if(local) {
-              const auto home=locate(nc+a);
-              const auto cached=neighborhoods.find(home);
-              if(cached!=neighborhoods.end()) {
-                candidates=cached->second;
-              } else {
-                std::vector<Cell> visited;
-                for(int i=-1; i<=1; ++i) {
-                  for(int j=-1; j<=1; ++j) {
-                    for(int k=-1; k<=1; ++k) {
-                      Cell cell{{home[0]+i,home[1]+j,home[2]+k}};
-                      if(data_.pbc) {
-                        for(int axis=0; axis<3; ++axis) {
-                          cell[axis]=(cell[axis]+counts[axis])%counts[axis];
-                        }
+          if(local) {
+            const auto home=locate(nc+a);
+            const auto cached=neighborhoods.find(home);
+            if(cached!=neighborhoods.end()) {
+              candidates=cached->second;
+            } else {
+              std::vector<Cell> visited;
+              for(int i=-1; i<=1; ++i) {
+                for(int j=-1; j<=1; ++j) {
+                  for(int k=-1; k<=1; ++k) {
+                    Cell cell{{home[0]+i,home[1]+j,home[2]+k}};
+                    if(data_.pbc) {
+                      for(int axis=0; axis<3; ++axis) {
+                        cell[axis]=(cell[axis]+counts[axis])%counts[axis];
                       }
-                      if(std::find(visited.begin(),visited.end(),cell)!=visited.end()) {
-                        continue;
-                      }
-                      visited.push_back(cell);
-                      const auto found=cells.find(cell);
-                      if(found!=cells.end()) {
-                        candidates.insert(candidates.end(),found->second.begin(),found->second.end());
-                      }
+                    }
+                    if(std::find(visited.begin(),visited.end(),cell)!=visited.end()) {
+                      continue;
+                    }
+                    visited.push_back(cell);
+                    const auto found=cells.find(cell);
+                    if(found!=cells.end()) {
+                      candidates.insert(candidates.end(),found->second.begin(),found->second.end());
                     }
                   }
                 }
-                std::sort(candidates.begin(),candidates.end());
-                neighborhoods.emplace(home,candidates);
               }
+              std::sort(candidates.begin(),candidates.end());
+              neighborhoods.emplace(home,candidates);
             }
+          }
         } catch(...) {
           row.error=std::current_exception();
         }
@@ -1153,7 +1155,11 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
         if(row.error) {
           std::rethrow_exception(row.error);
         }
-        row.local ? ++localColumns_ : ++fullColumns_;
+        if(row.local) {
+          ++localColumns_;
+        } else {
+          ++fullColumns_;
+        }
         if(centers.size()+row.candidates.size()>static_cast<size_t>(INT_MAX)) {
           throw std::runtime_error("Entmax candidate topology exceeds signed-int capacity");
         }
