@@ -362,53 +362,83 @@ __global__ void backwardCenterKernel(Data data) {
 
 using DistanceRow = colvar::ReactiveVoronoiDistanceBackend::Row;
 
-// Each warp owns one center. Visit each pair from both endpoints to gather
-// derivatives without floating-point atomics. Only its first endpoint tallies
-// the value and virial. Keep the input orientation even at a half-box tie.
-__global__ void distanceRowsKernel(Data data, const unsigned* selection, int firstSize,
-                                   int count, const double* defects, DistanceRow* rows) {
-  const int row=blockIdx.x;
-  const unsigned center=selection[row];
-  const bool within=(firstSize==count);
-  const int begin=within || row>=firstSize ? 0 : firstSize;
-  const int end=within || row<firstSize ? count : firstSize;
+// Pack in selection order so nearby lanes read nearby coordinates and charges.
+struct DistanceCenter {
+  double xyz[3];
+  double q;
+};
+
+__global__ void packDistanceCenters(Data data, const unsigned* selection, int count,
+                                    const double* defects, DistanceCenter* packed) {
+  const int idx=blockIdx.x*blockDim.x+threadIdx.x;
+  if(idx<count) {
+    const unsigned c=selection[idx];
+    packed[idx]={{data.positions[3*c],data.positions[3*c+1],data.positions[3*c+2]},defects[c]};
+  }
+}
+
+// Four groups of 32 lanes share one tile. Each row still visits partners in
+// the same order and preserves endpoint orientation at a minimum-image tie.
+constexpr int distanceWarps=4;
+constexpr int distanceTile=distanceWarps*neighborThreads;
+__global__ void distanceRowsKernel(Data data, const DistanceCenter* packed, int firstSize,
+                                   int count, DistanceRow* rows) {
+  const int firstBlocks=(firstSize+distanceWarps-1)/distanceWarps;
+  const bool second=static_cast<int>(blockIdx.x)>=firstBlocks;
+  const int row=(second ? firstSize+(blockIdx.x-firstBlocks)*distanceWarps
+                 : blockIdx.x*distanceWarps)+threadIdx.y;
+  const bool within=firstSize==count;
+  const bool active=row<(second ? count : firstSize);
+  const int begin=within || second ? 0 : firstSize;
+  const int end=within || !second ? count : firstSize;
+  const DistanceCenter center=active ? packed[row] : DistanceCenter{};
+  const int loader=threadIdx.y*neighborThreads+threadIdx.x;
+  __shared__ DistanceCenter tile[distanceTile];
   DistanceRow sum{};
-  for(int other=begin+threadIdx.x; other<end; other+=blockDim.x) {
-    if(other==row) {
-      continue;
+  for(int base=begin; base<end; base+=distanceTile) {
+    if(base+loader<end) {
+      tile[loader]=packed[base+loader];
     }
-    const bool first=row<other;
-    const unsigned partner=selection[other];
-    const unsigned i=first ? center : partner;
-    const unsigned k=first ? partner : center;
-    double displacement[3], squared=0;
-    for(int axis=0; axis<3; ++axis) {
-      double dx=data.positions[3*k+axis]-data.positions[3*i+axis];
-      if(data.pbc) {
-        dx=Tools::pbc(__dmul_rn(dx,data.inverseBox[axis]))*data.box[axis];
+    __syncthreads();
+    for(int offset=threadIdx.x; offset<distanceTile && base+offset<end; offset+=neighborThreads) {
+      const int other=base+offset;
+      if(!active || other==row) {
+        continue;
       }
-      displacement[axis]=dx;
-      squared+=dx*dx;
-    }
-    const double length=sqrt(squared);
-    if(!isfinite(length) || length<=DBL_EPSILON) {
-      atomicMin(data.invalid,0ULL);
-      continue;
-    }
-    sum.sensitivity-=length*defects[partner];
-    const double factor=-defects[i]*defects[k]/length;
-    for(int a=0; a<3; ++a) {
-      const double gradient=factor*displacement[a];
-      sum.gradient[a]+=first ? -gradient : gradient;
-      if(first) {
-        for(int b=0; b<3; ++b) {
-          sum.virial[3*a+b]-=gradient*displacement[b];
+      const bool first=row<other;
+      const DistanceCenter partner=tile[offset];
+      const auto& i=first ? center : partner;
+      const auto& k=first ? partner : center;
+      double displacement[3], squared=0;
+      for(int axis=0; axis<3; ++axis) {
+        double dx=k.xyz[axis]-i.xyz[axis];
+        if(data.pbc) {
+          dx=Tools::pbc(__dmul_rn(dx,data.inverseBox[axis]))*data.box[axis];
+        }
+        displacement[axis]=dx;
+        squared+=dx*dx;
+      }
+      const double length=sqrt(squared);
+      if(!isfinite(length) || length<=DBL_EPSILON) {
+        atomicMin(data.invalid,0ULL);
+        continue;
+      }
+      sum.sensitivity-=length*partner.q;
+      const double factor=-i.q*k.q/length;
+      for(int a=0; a<3; ++a) {
+        const double gradient=factor*displacement[a];
+        sum.gradient[a]+=first ? -gradient : gradient;
+        if(first) {
+          for(int b=0; b<3; ++b) {
+            sum.virial[3*a+b]-=gradient*displacement[b];
+          }
         }
       }
+      if(first) {
+        sum.value-=length*i.q*k.q;
+      }
     }
-    if(first) {
-      sum.value-=length*defects[i]*defects[k];
-    }
+    __syncthreads();
   }
   // The single-warp specialization needs no shared scratch memory.
   sum.value=reduce<neighborThreads>(sum.value,false,nullptr);
@@ -419,7 +449,7 @@ __global__ void distanceRowsKernel(Data data, const unsigned* selection, int fir
   for(double& x : sum.virial) {
     x=reduce<neighborThreads>(x,false,nullptr);
   }
-  if(threadIdx.x==0) {
+  if(active && threadIdx.x==0) {
     rows[row]=sum;
   }
 }
@@ -443,6 +473,7 @@ protected:
   deviceBuffer<double> mean_;
   deviceBuffer<unsigned> distanceSelection_;
   deviceBuffer<DistanceRow> distanceRows_;
+  deviceBuffer<DistanceCenter> distanceCenters_;
   deviceBuffer<double> derivatives_;
   deviceBuffer<double> virialPartials_;
   deviceBuffer<double> virial_;
@@ -649,8 +680,14 @@ public:
     // The backward pass uploads its own sensitivity before it reads this buffer.
     cudaCheck(cudaMemcpyAsync(sensitivity_.data(),defects.data(),defects.size()*sizeof(double),
                               cudaMemcpyHostToDevice,stream_),"copy defects");
-    distanceRowsKernel<<<selection.size(),neighborThreads,0,stream_>>>(
-      data_,distanceSelection_.data(),firstSize,selection.size(),sensitivity_.data(),distanceRows_.data());
+    distanceCenters_.resize(selection.size());
+    packDistanceCenters<<<(selection.size()+denseThreads-1)/denseThreads,denseThreads,0,stream_>>>(
+      data_,distanceSelection_.data(),selection.size(),sensitivity_.data(),distanceCenters_.data());
+    cudaCheck(cudaGetLastError(),"pack distance centers");
+    const auto blocks=(firstSize+distanceWarps-1)/distanceWarps
+                      +(selection.size()-firstSize+distanceWarps-1)/distanceWarps;
+    distanceRowsKernel<<<blocks,dim3(neighborThreads,distanceWarps),0,stream_>>>(
+      data_,distanceCenters_.data(),firstSize,selection.size(),distanceRows_.data());
     cudaCheck(cudaGetLastError(),"distance rows kernel");
     cudaCheck(cudaMemcpyAsync(rows.data(),distanceRows_.data(),rows.size()*sizeof(DistanceRow),
                               cudaMemcpyDeviceToHost,stream_),"copy distance rows");
