@@ -2046,8 +2046,9 @@ fixed molecular identity because the atom that carries the proton can change.
 This Action assigns every atom in ASSIGNED continuously to the atoms in
 CENTERS and reduces the resulting coordination defects to one scalar.  The
 same assignment is shared by [VORONOI_DISTANCE](VORONOI_DISTANCE.md) and
-[VORONOI_POSITION](VORONOI_POSITION.md).  Together the three Actions describe
-the amount, separation, and location of coordination defects without
+[VORONOI_POSITION](VORONOI_POSITION.md), and
+[VORONOI_ROLE](VORONOI_ROLE.md). Together the four Actions describe
+the amount, separation, location, and geometric environment of coordination defects without
 hard-coding water, glycine, a catalyst, or an atom-list position.
 
 The soft-assignment construction follows
@@ -2062,7 +2063,7 @@ The examples below use the keywords of the PLUMED Actions. When translating
 a published input, match the center order, reference occupancies, units and
 pair selections, then compare values and derivatives on the same coordinates.
 
-All three Actions are in the default `colvar` module and can run on the
+All four Actions are in the default `colvar` module and can run on the
 CPU with no additional library.  For CUDA, follow the
 [backend setup](#shared-and-cuda-assignment-backends).  Bias examples using
 [OPES_METAD](OPES_METAD.md) require the `opes` module.
@@ -2592,7 +2593,9 @@ counts assigned atoms in a dynamic role. COEFFICIENTS defaults to one.
 
 ANCHORS are distinct atoms, not necessarily in CENTERS or ASSIGNED. They
 are geometry selectors, not extra assignment centers. SWITCH uses the same
-length units as KAPPA and the supplied coordinates. All anchors use the same
+length units as the supplied coordinates; KAPPA has inverse-length units for
+LINEAR scores. GAUSSIAN uses a length-valued SIGMA instead of KAPPA.
+All anchors use the same
 switching function. COMPLEMENT accepts one 0/1 value or one per anchor.
 SELECT is an optional static subset of CENTERS; the role weights still vary
 continuously within that subset. The role is not normalized over centers.
@@ -2627,6 +2630,58 @@ PRINT ARG=bridge,bridge_h,first_h FILE=COLVAR
 The radii and sharpness above illustrate syntax, not transferable chemical
 parameters. Combine scalar populations with CUSTOM for symmetry-invariant
 moments, keeping independent structural diagnostics for state assignment.
+
+## Choosing and composing roles
+
+For one anchor, the contact and complement form an exact partition of unity.
+With identical assignment, SELECT, COEFFICIENTS, REFERENCE, and POWER,
+$Q_p(c)+Q_p(1-c)=\sum_i b_i(n_i-\nu_i)^p$.
+For two anchors the four products $c_a c_b$, $c_a(1-c_b)$,
+$(1-c_a)c_b$, and $(1-c_a)(1-c_b)$ similarly sum to one.
+This is an algebraic identity; a contact role still has smooth tails and does
+not count an integer chemical species. POWER=0 is a geometric contact
+reduction, so it can be equivalent to a coordination number for one anchor.
+The new information is obtained by coupling geometry to assignment defects,
+not by renaming a contact count.
+
+A useful minimal selection is:
+
+- Protonation or ionization: VORONOI_COORDINATION and physically chosen
+  reference occupancies.
+- Defect separation or interface localization: VORONOI_DISTANCE or
+  VORONOI_POSITION, with the documented PBC convention.
+- Bridge formation: two-anchor VORONOI_ROLE with POWER=0; monitor POWER=1
+  separately to distinguish protonated and deprotonated bridges.
+- Hydrolysis or ligand exchange: combine a role population with a heavy-atom
+  distance or contact count. A proton population alone cannot establish
+  heavy-atom connectivity.
+- Solute versus solvent response: one-anchor contact and complement with
+  POWER=2; both must use the same reference vector to obey the partition
+  identity. Neither quantity is an electronic charge.
+
+All anchors within an action currently share one SWITCH. Mixed bond types
+that need different contact functions are not expressible as a single
+heterogeneous product in this interface. Multiplying aggregate role totals
+is not a substitute for multiplying memberships of the same center.
+The same caution applies to identifying one shared proton: that observable
+requires retaining assigned-atom identity and removing self-center terms;
+this Action does not calculate it.
+
+KAPPA, SIGMA, reference occupancies and SWITCH change the observable.
+Exact certificate parameters change candidate-search work and fallback
+frequency, not the observable. Approximate NLIST settings have a different
+accuracy contract. ENTMAX15 and CUDA currently require one MPI rank;
+Softmax CPU supports MPI. Check the backend compatibility table before
+combining options.
+
+Before biasing, verify values on independently labeled structures, Cartesian
+and box derivatives, atom permutation/PBC behavior, and the intended
+backend. After biasing, remove any geometry guide and test state persistence;
+then assess repeated bidirectional transitions, statistical overlap and
+reweighted uncertainty. A separated scatter plot, one forced crossing, or a
+finite trajectory does not establish a reaction mechanism, a transition
+state, or a converged free energy. Keep the full published CV set when
+comparing a new representation with a literature projection.
 */
 //+ENDPLUMEDOC
 

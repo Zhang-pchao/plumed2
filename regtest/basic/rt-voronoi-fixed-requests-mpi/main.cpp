@@ -20,7 +20,8 @@ std::vector<Row> trajectory(MPI_Comm comm) {
   p.cmd("setLogFile","/dev/null");
   p.cmd("init");
   p.cmd("readInputLine","v: VORONOI_POSITION CENTERS=1,2 ASSIGNED=3-6 KAPPA=5 REFERENCE=1.7 AXIS=X ORIGIN=0.1 NOPBC NLIST NL_CUTOFF=2 NL_SKIN=0.2 NL_STRIDE=3 BACKEND=CPU");
-  p.cmd("readInputLine","b: RESTRAINT ARG=v AT=0.3 KAPPA=2 STRIDE=2");
+  p.cmd("readInputLine","r: VORONOI_ROLE CENTERS=1,2 ASSIGNED=3,4 ANCHORS=5,6 SWITCH={RATIONAL R_0=1 NN=6 MM=12} COMPLEMENT=0,1 KAPPA=3 REFERENCE=.4,.8 POWER=2 NOPBC BACKEND=CPU");
+  p.cmd("readInputLine","b: RESTRAINT ARG=v,r AT=0.3,.2 KAPPA=2,3 STRIDE=2");
   std::vector<Row> rows;
   for(int step=0; step<8; ++step) {
     std::vector<int> ids;
