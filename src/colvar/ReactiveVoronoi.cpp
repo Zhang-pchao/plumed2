@@ -2805,7 +2805,8 @@ ENTMAX15 and skips only centers with both zero defect and zero assignment
 derivative support. It evaluates the same Entmax pair observable, not the
 original Softmax observable. Compact active index lists preserve the original summation order while avoiding
 inactive entries in the pair loop. The remaining pair cost is quadratic in the
-number of active selected centers.
+number of active selected centers. With an older Entmax CUDA extension that
+cannot report complete derivative support, SPARSE_PAIR evaluates all selected pairs.
 
 `REDUCTION=DIPOLE` instead returns `sqrt(D.D+eps*eps)-eps`, with
 `D=sum_i q_i mic(r_i-r_ref)` and `eps=DIPOLE_EPS` (default 1e-6 length units).
@@ -2843,7 +2844,9 @@ neighbor construction, and other MD costs. Both coordinate derivatives and all
 nine affine-cell derivatives include the explicit cell dependence of the formula.
 For a triclinic cell this is a basis-dependent charge-mode norm, not a Euclidean
 pair separation. It also depends on finite cell size; multiple defects can cancel.
-Keep a separate activity coordinate such as VORONOI_COORDINATION POWER=2.
+For example, alternating +1 and -1 defects around an axis-aligned rectangle
+cancel in all three axial harmonics for any side lengths. POWER=2 also stays
+constant at four. A pair observable can resolve changes in these separations.
 The regularized norm has zero slope at zero. Saturated Entmax assignments can
 still produce flat neutral regions; periodic smoothness does not establish
 sampling efficiency or reaction-coordinate quality. No legacy PAIR equivalence
@@ -3028,20 +3031,31 @@ void VoronoiDistance::calculate() {
     for(unsigned i=0; i<activeCenters.size(); ++i) {
       activeCenters[i]=defect[i]!=0.0;
     }
-    for(const auto& pair: assignment.pairs) {
-      if(pair.weight>0.0 && pair.weight<1.0) {
-        activeCenters[pair.center]=true;
-      }
-    }
     if(assignment.cuda) {
-      auto* entmax=dynamic_cast<ReactiveVoronoiEntmaxBackend*>(assignment.cuda.get());
-      if(!entmax) {
-        error("SPARSE_PAIR requires Entmax derivative support");
+      if(auto* entmax=dynamic_cast<ReactiveVoronoiExactSupportBackend*>(assignment.cuda.get())) {
+        std::vector<unsigned> support;
+        entmax->activeCenters(support);
+        for(const unsigned center: support) {
+          activeCenters[center]=true;
+        }
+      } else {
+        // Older extensions identify support by 0 < weight < 1.
+        std::fill(activeCenters.begin(),activeCenters.end(),true);
       }
-      std::vector<unsigned> support;
-      entmax->activeCenters(support);
-      for(const unsigned center: support) {
-        activeCenters[center]=true;
+    } else if(!assignment.pairs.empty()) {
+      const unsigned missing=centers_.size();
+      std::vector<unsigned> firstCenter(assigned_.size(),missing);
+      for(const auto& pair: assignment.pairs) {
+        if(pair.weight>0.0) {
+          unsigned& first=firstCenter[pair.assigned];
+          if(first==missing) {
+            first=pair.center;
+          } else {
+            // Both sites have a derivative even if the first weight rounded to one.
+            activeCenters[first]=true;
+            activeCenters[pair.center]=true;
+          }
+        }
       }
     }
   }
@@ -3296,7 +3310,8 @@ void VoronoiDistance::calculateDipole(const Assignment& assignment) {
     displacements[i]=pbc_ ? pbcDistance(reference,getPosition(i)) : getPosition(i);
     dipole+=defect[i]*displacements[i];
   }
-  const double norm=std::sqrt(dipole.modulo2()+dipoleEpsilon_*dipoleEpsilon_);
+  const double squared=dipole.modulo2();
+  const double norm=std::sqrt(squared+dipoleEpsilon_*dipoleEpsilon_);
   const Vector direction=(1.0/norm)*dipole;
   std::vector<double> sensitivity(centers_.size());
   std::vector<Vector> derivatives(getNumberOfAtoms());
@@ -3310,7 +3325,7 @@ void VoronoiDistance::calculateDipole(const Assignment& assignment) {
     }
   }
   addAssignmentDerivatives(assignment,sensitivity,derivatives,virial);
-  finalize(norm-dipoleEpsilon_,derivatives,virial);
+  finalize(squared/(norm+dipoleEpsilon_),derivatives,virial);
 }
 
 //+PLUMEDOC COLVAR VORONOI_POSITION

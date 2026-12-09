@@ -69,6 +69,11 @@ public:
   virtual std::string statistics() const = 0;
 };
 
+/// activeCenters() includes every member of every non-singleton support,
+/// including a dominant positive weight that rounded to one in FP64.
+/// A separate type allows older Entmax extensions to use the full pair fallback.
+class ReactiveVoronoiExactSupportBackend : public ReactiveVoronoiEntmaxBackend {};
+
 /// Optional capability of an assignment backend. The two selections are stored
 /// consecutively; firstSize == selection.size() requests unique within-group pairs.
 class ReactiveVoronoiDistanceBackend {

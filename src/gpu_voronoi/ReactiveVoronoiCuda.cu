@@ -858,6 +858,11 @@ __global__ void entmaxColumns(EntmaxData d) {
     }
   }
   d.supportCount[a]=active;
+  if(active>1) {
+    for(int q=0; q<active; ++q) {
+      atomicExch(d.active+data.candidateCenters[d.support[begin+q]],1u);
+    }
+  }
 }
 
 __global__ void entmaxOccupancy(EntmaxData d) {
@@ -869,14 +874,10 @@ __global__ void entmaxOccupancy(EntmaxData d) {
     return;
   }
   double sum=0;
-  unsigned active=0;
   for(int q=d.base.centerOffsets[c]; q<d.base.centerOffsets[c+1]; ++q) {
-    const double w=d.weights[d.centerEntries[q]];
-    sum+=w;
-    active=active || (w>0 && w<1);
+    sum+=d.weights[d.centerEntries[q]];
   }
   d.base.occupancy[c]=sum;
-  d.active[c]=active;
 }
 
 __global__ void entmaxBackwardAssigned(EntmaxData d) {
@@ -941,7 +942,7 @@ __global__ void entmaxBackwardCenters(EntmaxData d) {
 }
 
 class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
-  public colvar::ReactiveVoronoiEntmaxBackend {
+  public colvar::ReactiveVoronoiExactSupportBackend {
   using Cell=std::array<long long,3>;
   struct Hash {
     size_t operator()(const Cell& c) const {
@@ -1444,6 +1445,7 @@ public:
       cudaCheck(cudaMemcpyAsync(positions_.data(),x,3*atoms*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax positions");
       cudaCheck(cudaMemcpyAsync(movement_.data(),movementHost_.data(),atoms*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax movement");
     }
+    cudaCheck(cudaMemsetAsync(active_.data(),0,numCenters_*sizeof(unsigned),stream_),"clear Entmax derivative support");
     cudaCheck(cudaMemsetAsync(weights_.data(),0,pairs_*sizeof(double),stream_),"clear Entmax weights");
     cudaCheck(cudaMemsetAsync(invalid_.data(),0xff,sizeof(unsigned long long),stream_),"clear Entmax error");
     if(events) {

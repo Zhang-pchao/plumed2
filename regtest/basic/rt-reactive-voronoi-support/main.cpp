@@ -1,0 +1,89 @@
+#include "plumed/wrapper/Plumed.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+struct Result {
+  double value=0;
+  std::vector<double> forces;
+  std::array<double,9> virial{};
+};
+
+Result evaluate(const std::vector<double>& positions, const std::string& options) {
+  PLMD::Plumed p;
+  int natoms=positions.size()/3, step=0;
+  double dt=0.001;
+  std::array<double,9> box{{20,0,0,0,20,0,0,0,20}};
+  std::vector<double> masses(natoms,1.0);
+  Result result;
+  result.forces.resize(positions.size());
+  p.cmd("setNatoms",&natoms);
+  p.cmd("setTimestep",&dt);
+  p.cmd("init");
+  p.cmd("readInputLine",("v: VORONOI_DISTANCE BACKEND=CPU KAPPA=3 "+options).c_str());
+  p.cmd("readInputLine","b: BIASVALUE ARG=v");
+  p.cmd("setStep",&step);
+  p.cmd("setPositions",positions.data());
+  p.cmd("setBox",box.data());
+  p.cmd("setMasses",masses.data());
+  p.cmd("setForces",result.forces.data());
+  p.cmd("setVirial",result.virial.data());
+  p.cmd("calc");
+  p.cmd("getBias",&result.value);
+  return result;
+}
+
+void near(double a, double b, double tolerance) {
+  if(!(std::abs(a-b)<=tolerance)) {
+    throw std::runtime_error("distance reduction mismatch");
+  }
+}
+
+int main() {
+  const std::string pair=" CENTERS=1-3 ASSIGNED=4,5 REFERENCE=1,0,0 GROUP1=1 GROUP2=3 ";
+  for(const std::string options: {"KSV","ASSIGNMENT=ENTMAX15"}) {
+    for(const double offset: {-1.e-9,1.e-9,1.e-7}) {
+      // On the shared side, the dominant weight can round to one while dq/dx is nonzero.
+      std::vector<double> x{1,2,2, 3,2,2, 8,2,2, 2-1./3+offset,2,2, 8.25,2,2};
+      const Result full=evaluate(x,options+pair+"REDUCTION=PAIR");
+      const Result sparse=evaluate(x,options+pair+"REDUCTION=SPARSE_PAIR");
+      if(offset>0 && !(std::abs(full.forces[9])>1.e-8)) {
+        throw std::runtime_error("lost the reference force on a shared hydrogen");
+      }
+      near(sparse.value,full.value,1.e-13);
+      for(unsigned i=0; i<x.size(); ++i) {
+        near(sparse.forces[i],full.forces[i],1.e-13);
+      }
+      for(unsigned i=0; i<9; ++i) {
+        near(sparse.virial[i],full.virial[i],1.e-13);
+      }
+    }
+  }
+
+  const auto tiny=evaluate({1,2,2, 3,2,2, 1,2.2,2, 3,2.2,2},
+                           "KSV NOPBC CENTERS=1,2 ASSIGNED=3,4 GROUP1=1,2 "
+                           "REFERENCE=0.99999999997089617,1.00000000002910383 REDUCTION=DIPOLE DIPOLE_EPS=1");
+  near(tiny.value,std::ldexp(1.,-69),1.e-32);
+
+  const std::string pool="KSV CENTERS=1-4 ASSIGNED=5-8 GROUP1=1-4 REFERENCE=0,2,2,0 REDUCTION=";
+  std::array<double,2> chord{};
+  for(unsigned frame=0; frame<2; ++frame) {
+    const double right=7.+2.*frame;
+    std::vector<double> x{5,5,5, right,5,5, 5,12,5, right,12,5,
+                          5,5,5.15, right,5,5.15, 5,12,5.15, right,12,5.15};
+    const auto fourier=evaluate(x,pool+"FOURIER");
+    near(fourier.value,0.,1.e-25);
+    for(double force: fourier.forces) {
+      near(force,0.,1.e-12);
+    }
+    chord[frame]=evaluate(x,pool+"CHORD_PAIR").value;
+  }
+  if(!(chord[1]-chord[0]>1.)) {
+    throw std::runtime_error("chord pair lost the change in separation");
+  }
+  std::ofstream("output")<<"PASS support boundaries and distance reductions\n";
+}
