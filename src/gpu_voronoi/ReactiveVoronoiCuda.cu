@@ -1465,6 +1465,20 @@ public:
 
   void backward(const double* sensitivity,double* derivatives,double* virial) override {
     HostWallTimer timer(backwardSeconds_);
+    // A singleton column has zero Jacobian. If every multi-support site
+    // has zero sensitivity, the entire assignment contraction vanishes.
+    bool needsBackward=false;
+    for(int c=0; c<numCenters_; ++c) {
+      if(hostActive_[c] && sensitivity[c]!=0.0) {
+        needsBackward=true;
+        break;
+      }
+    }
+    if(!needsBackward) {
+      std::fill_n(derivatives,3*(numCenters_+numAssigned_),0.0);
+      std::fill_n(virial,9,0.0);
+      return;
+    }
     CUDAHELPERS::deviceGuard guard(device_);
     cudaCheck(cudaMemcpyAsync(sensitivity_.data(),sensitivity,numCenters_*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax sensitivities");
     cudaCheck(cudaMemsetAsync(pairDerivatives_.data(),0,3*pairs_*sizeof(double),stream_),"clear Entmax pair derivatives");

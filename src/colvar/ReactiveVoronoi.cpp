@@ -2872,7 +2872,8 @@ and defaults to 0.01 in the current length units. The reduction is smooth across
 cell images and at coincident center positions. It has analytical atomic and
 cell derivatives, requires PBC and BACKEND=CPU, and supports nonneutral pools
 and disjoint groups. Assignment regularity and its own declared restrictions
-still apply. The pair loop remains quadratic, unlike the full-pool FOURIER
+still apply. Entmax excludes sites with both zero defect and zero derivative
+support. The pair loop remains quadratic in participating sites, unlike the full-pool FOURIER
 reduction. For orthogonal cells and separations small relative to the cell,
 the chord approaches Euclidean distance (apart from the regularizer).
 For general cells it defines a basis-dependent periodic metric, not a minimum
@@ -2896,6 +2897,7 @@ class VoronoiDistance : public SoftVoronoiBase {
   double dipoleEpsilon_=1e-6;
   double fourierEpsilon_=1e-2;
   double chordEpsilon_=1e-2;
+  std::vector<bool> activeDefects(const Assignment&,const std::vector<double>&) const;
   void calculateChordPair(const Assignment&);
   void calculateFourier(const Assignment&);
   void calculateDipole(const Assignment&);
@@ -3006,28 +3008,10 @@ VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
   }
 }
 
-void VoronoiDistance::calculate() {
-  const Assignment& assignment=calculateAssignment();
-  if(reduction_=="CHORD_PAIR") {
-    calculateChordPair(assignment);
-    return;
-  }
-  if(reduction_=="FOURIER") {
-    calculateFourier(assignment);
-    return;
-  }
-  if(reduction_=="DIPOLE") {
-    calculateDipole(assignment);
-    return;
-  }
-  const std::vector<double> defect=defects(assignment);
-  std::vector<double> derivativeByDefect(centers_.size(),0.0);
-  std::vector<Vector> derivatives(getNumberOfAtoms());
-  Tensor virial;
-  double value=0.0;
-
+std::vector<bool> VoronoiDistance::activeDefects(const Assignment& assignment,
+    const std::vector<double>& defect) const {
   std::vector<bool> activeCenters(centers_.size(),true);
-  if(reduction_=="SPARSE_PAIR") {
+  if(assignmentMethod_=="ENTMAX15") {
     for(unsigned i=0; i<activeCenters.size(); ++i) {
       activeCenters[i]=defect[i]!=0.0;
     }
@@ -3059,6 +3043,31 @@ void VoronoiDistance::calculate() {
       }
     }
   }
+  return activeCenters;
+}
+
+void VoronoiDistance::calculate() {
+  const Assignment& assignment=calculateAssignment();
+  if(reduction_=="CHORD_PAIR") {
+    calculateChordPair(assignment);
+    return;
+  }
+  if(reduction_=="FOURIER") {
+    calculateFourier(assignment);
+    return;
+  }
+  if(reduction_=="DIPOLE") {
+    calculateDipole(assignment);
+    return;
+  }
+  const std::vector<double> defect=defects(assignment);
+  std::vector<double> derivativeByDefect(centers_.size(),0.0);
+  std::vector<Vector> derivatives(getNumberOfAtoms());
+  Tensor virial;
+  double value=0.0;
+
+  const auto activeCenters=reduction_=="SPARSE_PAIR" ? activeDefects(assignment,defect) :
+                           std::vector<bool>(centers_.size(),true);
   std::vector<unsigned> gpuSelection;
   unsigned gpuFirst=0;
   for(unsigned row=0; row<selection_.size(); ++row) {
@@ -3165,10 +3174,21 @@ void VoronoiDistance::calculateChordPair(const Assignment& assignment) {
   double value=0.0;
   const bool within=firstSize_==selection_.size();
   const bool directOwner=ownsDirectDerivatives();
-  for(unsigned row=0; row<firstSize_; ++row) {
-    const unsigned i=selection_[row];
-    for(unsigned col=within ? row+1 : firstSize_; col<selection_.size(); ++col) {
-      const unsigned k=selection_[col];
+  const auto participating=activeDefects(assignment,defect);
+  std::vector<unsigned> selected;
+  unsigned first=0;
+  for(unsigned row=0; row<selection_.size(); ++row) {
+    if(participating[selection_[row]]) {
+      selected.push_back(selection_[row]);
+      if(row<firstSize_) {
+        ++first;
+      }
+    }
+  }
+  for(unsigned row=0; row<first; ++row) {
+    const unsigned i=selected[row];
+    for(unsigned col=within ? row+1 : first; col<selected.size(); ++col) {
+      const unsigned k=selected[col];
       Vector fractional=getPbc().realToScaled(getPosition(k)-getPosition(i));
       Vector sine, cosine;
       double squared=0.0;
