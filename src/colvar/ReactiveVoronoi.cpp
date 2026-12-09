@@ -28,6 +28,7 @@
 #include "tools/Communicator.h"
 #include "tools/NeighborList.h"
 #include "tools/OpenMP.h"
+#include "tools/SwitchingFunction.h"
 
 #include <algorithm>
 #include <array>
@@ -284,6 +285,8 @@ protected:
   std::shared_ptr<NeighborList> neighborList_;
   std::vector<AtomNumber> centers_;
   std::vector<AtomNumber> assigned_;
+  // Geometry-only atoms used by derived reductions; never assignment candidates.
+  std::vector<AtomNumber> additionalAtoms_;
   std::vector<double> reference_;
 
   static void registerCommonKeywords(Keywords&);
@@ -767,13 +770,13 @@ void SoftVoronoiBase::finishSetup(const std::string& displayName) {
     setLaunchable();
   }
   // PLUMED 2.8 needs the full atom list to preserve absolute-index mapping.
-  if(certified_) {
-    auto atomList=centers_;
-    atomList.insert(atomList.end(),assigned_.begin(),assigned_.end());
-    requestAtoms(atomList);
-  } else {
-    requestAtoms(neighborList_->getFullAtomList());
+  auto atomList=centers_;
+  atomList.insert(atomList.end(),assigned_.begin(),assigned_.end());
+  if(!certified_) {
+    atomList=neighborList_->getFullAtomList();
   }
+  atomList.insert(atomList.end(),additionalAtoms_.begin(),additionalAtoms_.end());
+  requestAtoms(atomList);
   log.printf("  %s assigns %u atoms over %u centers with kappa %g\n",
              displayName.c_str(),static_cast<unsigned>(assigned_.size()),
              static_cast<unsigned>(centers_.size()),kappa_);
@@ -828,11 +831,11 @@ SoftVoronoiBase::~SoftVoronoiBase() {
 bool SoftVoronoiBase::sharedCoordinatesMatch() const {
   if(!shared_->valid || shared_->step!=getStep() ||
       shared_->evaluation!=getEvaluationId() ||
-      shared_->positions.size()!=getPositions().size()) {
+      shared_->positions.size()!=centers_.size()+assigned_.size()) {
     return false;
   }
   const auto& positions=getPositions();
-  for(unsigned i=0; i<positions.size(); ++i) {
+  for(unsigned i=0; i<shared_->positions.size(); ++i) {
     for(unsigned k=0; k<3; ++k) {
       if(positions[i][k]!=shared_->positions[i][k]) {
         return false;
@@ -864,7 +867,10 @@ void SoftVoronoiBase::resetSharedEvaluation() {
   shared_->valid=false;
   shared_->geometry.clear();
   shared_->assignments.clear();
-  shared_->positions=getPositions();
+  // Role anchors do not change assignment weights. Share only the immutable
+  // center/assigned prefix even when reductions request different extra atoms.
+  shared_->positions.assign(getPositions().begin(),
+                            getPositions().begin()+centers_.size()+assigned_.size());
   shared_->box=getPbc().getBox();
   shared_->step=getStep();
   shared_->evaluation=getEvaluationId();
@@ -2566,6 +2572,204 @@ void VoronoiCoordination::calculate() {
   Tensor virial;
   addAssignmentDerivatives(assignment,derivativeByDefect,
                            derivatives,virial);
+  finalize(value,derivatives,virial);
+}
+
+//+PLUMEDOC COLVAR VORONOI_ROLE
+/*
+Calculate a smooth geometry-dependent role reduction of Voronoi occupancies.
+
+For a center i and anchors a, let c_ia be the SWITCH contact of their distance.
+COMPLEMENT=1 replaces that contact by 1-c_ia. The role membership is the
+product m_i of these factors. This action returns
+
+$$ Q_p=\sum_{i\in SELECT} b_i m_i (n_i-\nu_i)^p,\qquad p=0,1,2. $$
+
+The occupancies n_i and references nu_i are defined by
+[VORONOI_COORDINATION](VORONOI_COORDINATION.md). POWER=0 counts role membership
+and does not use n_i or REFERENCE in its value. POWER=1 with REFERENCE=0
+counts assigned atoms in a dynamic role. COEFFICIENTS defaults to one.
+
+ANCHORS are distinct atoms, not necessarily in CENTERS or ASSIGNED. They
+are geometry selectors, not extra assignment centers. SWITCH uses the same
+length units as KAPPA and the supplied coordinates. All anchors use the same
+switching function. COMPLEMENT accepts one 0/1 value or one per anchor.
+SELECT is an optional static subset of CENTERS; the role weights still vary
+continuously within that subset. The role is not normalized over centers.
+
+Two anchors with COMPLEMENT=0,0 select a shared contact region, such as a
+bridge oxygen between two heavy atoms. COMPLEMENT=0,1 selects contact with
+the first anchor excluding contact with the second. These are overlapping
+geometric roles, not an exclusive molecular partition, quantum bond order,
+or a measure of one proton shared between distinct centers. Do not multiply
+aggregate role populations and interpret the result as same-proton sharing.
+
+Both terms in the derivative of m_i times (n_i-nu_i)^p are included, together
+with their box derivatives. In particular, moving only an anchor changes
+this action even though the underlying assignment can be reused. A zero
+role factor is handled without division by the product. The smoothness of
+the result depends on the selected switching function and assignment map.
+
+The Softmax/Entmax assignment, backend selection and exact certificates are
+shared with VORONOI_COORDINATION. These controls do not truncate role
+contacts. A small or saturated role/assignment gradient can still be a poor
+bias coordinate; inspect representative structures before sampling.
+
+```plumed
+UNITS LENGTH=A
+# O centers 1-4, H atoms 5-12, and two heavy-atom anchors 13 and 14.
+bridge: VORONOI_ROLE CENTERS=1-4 ASSIGNED=5-12 ANCHORS=13,14 SWITCH={RATIONAL R_0=2 NN=6 MM=12} KAPPA=3 REFERENCE=0 POWER=0
+bridge_h: VORONOI_ROLE CENTERS=1-4 ASSIGNED=5-12 ANCHORS=13,14 SWITCH={RATIONAL R_0=2 NN=6 MM=12} KAPPA=3 REFERENCE=0 POWER=1
+first_h: VORONOI_ROLE CENTERS=1-4 ASSIGNED=5-12 ANCHORS=13,14 COMPLEMENT=0,1 SWITCH={RATIONAL R_0=2 NN=6 MM=12} KAPPA=3 REFERENCE=0 POWER=1
+PRINT ARG=bridge,bridge_h,first_h FILE=COLVAR
+```
+
+The radii and sharpness above illustrate syntax, not transferable chemical
+parameters. Combine scalar populations with CUSTOM for symmetry-invariant
+moments, keeping independent structural diagnostics for state assignment.
+*/
+//+ENDPLUMEDOC
+
+class VoronoiRole : public SoftVoronoiBase {
+  std::vector<unsigned> selected_, anchors_;
+  std::vector<double> coefficients_;
+  std::vector<int> complement_;
+  SwitchingFunction switching_;
+  int power_=1;
+public:
+  explicit VoronoiRole(const ActionOptions&);
+  static void registerKeywords(Keywords&);
+  void calculate() override;
+};
+
+PLUMED_REGISTER_ACTION(VoronoiRole,"VORONOI_ROLE")
+
+void VoronoiRole::registerKeywords(Keywords& keys) {
+  Colvar::registerKeywords(keys);
+  registerCommonKeywords(keys);
+  keys.add("atoms","SELECT","Optional static subset of CENTERS included in the role");
+  keys.add("atoms","ANCHORS","Distinct geometry anchors; these do not enter the assignment pool");
+  keys.add("optional","SWITCH","Smooth anchor-center contact switching function");
+  keys.add("optional","COMPLEMENT","One 0/1 value or one per anchor; 1 uses one minus its contact");
+  keys.add("optional","COEFFICIENTS","One coefficient or one per selected center");
+  keys.add("compulsory","POWER","1","Occupancy-defect power 0, 1, or 2; zero counts role membership");
+  setScalarDescription(keys,"the geometry-weighted reduction of Voronoi occupancies");
+}
+
+VoronoiRole::VoronoiRole(const ActionOptions& ao):
+  Action(ao), SoftVoronoiBase(ao) {
+  std::vector<AtomNumber> selectedAtoms, anchorAtoms;
+  parseAtomList("SELECT",selectedAtoms);
+  selected_=mapSelection(selectedAtoms,"SELECT",true);
+  parseAtomList("ANCHORS",anchorAtoms);
+  if(anchorAtoms.empty()) {
+    error("ANCHORS must contain at least one atom");
+  }
+  std::set<unsigned> uniqueAnchors;
+  auto requested=centers_;
+  requested.insert(requested.end(),assigned_.begin(),assigned_.end());
+  for(const auto atom: anchorAtoms) {
+    if(!uniqueAnchors.insert(atom.index()).second) {
+      error("ANCHORS contains duplicate atoms");
+    }
+    auto found=std::find(requested.begin(),requested.end(),atom);
+    if(found==requested.end()) {
+      anchors_.push_back(requested.size());
+      additionalAtoms_.push_back(atom);
+      requested.push_back(atom);
+    } else {
+      anchors_.push_back(found-requested.begin());
+    }
+  }
+  parseVector("COMPLEMENT",complement_);
+  if(complement_.empty()) {
+    complement_.assign(anchors_.size(),0);
+  } else if(complement_.size()==1) {
+    complement_.resize(anchors_.size(),complement_[0]);
+  }
+  if(complement_.size()!=anchors_.size()) {
+    error("COMPLEMENT must contain one value or one per anchor");
+  }
+  for(const int flag: complement_) {
+    if(flag!=0 && flag!=1) {
+      error("COMPLEMENT values must be 0 or 1");
+    }
+  }
+  parseVector("COEFFICIENTS",coefficients_);
+  if(coefficients_.empty()) {
+    coefficients_.assign(selected_.size(),1.0);
+  } else {
+    broadcastOrCheck(coefficients_,selected_.size(),"COEFFICIENTS");
+  }
+  parse("POWER",power_);
+  if(power_<0 || power_>2) {
+    error("POWER must be 0, 1, or 2");
+  }
+  std::string switching, errorMessage;
+  parse("SWITCH",switching);
+  if(switching.empty()) {
+    error("SWITCH is required");
+  }
+  switching_.set(switching,errorMessage);
+  if(!errorMessage.empty()) {
+    error("invalid SWITCH: "+errorMessage);
+  }
+  finishSetup("VORONOI_ROLE");
+  log.printf("  role uses %u anchors and %u selected centers, POWER=%d\n",
+             unsigned(anchors_.size()),unsigned(selected_.size()),power_);
+}
+
+void VoronoiRole::calculate() {
+  const Assignment& assignment=calculateAssignment();
+  const auto defect=defects(assignment);
+  std::vector<double> byDefect(centers_.size(),0.0);
+  std::vector<Vector> derivatives(getNumberOfAtoms());
+  Tensor virial;
+  double value=0.0;
+  std::vector<double> factors(anchors_.size()), slopes(anchors_.size());
+  std::vector<Vector> displacements(anchors_.size());
+  for(unsigned s=0; s<selected_.size(); ++s) {
+    const unsigned i=selected_[s];
+    double membership=1.0;
+    for(unsigned a=0; a<anchors_.size(); ++a) {
+      const unsigned j=anchors_[a];
+      if(!finiteVector(getPosition(j))) {
+        error("VORONOI_ROLE encountered a non-finite anchor coordinate");
+      }
+      displacements[a]=pbc_ ? pbcDistance(getPosition(i),getPosition(j)) :
+                       delta(getPosition(i),getPosition(j));
+      const double contact=switching_.calculateSqr(displacements[a].modulo2(),slopes[a]);
+      factors[a]=complement_[a] ? 1.0-contact : contact;
+      if(complement_[a]) {
+        slopes[a]=-slopes[a];
+      }
+      membership*=factors[a];
+    }
+    const double q=defect[i];
+    const double reduction=power_==0 ? 1.0 : (power_==1 ? q : q*q);
+    const double coefficient=coefficients_[s];
+    value+=coefficient*membership*reduction;
+    if(power_!=0) {
+      byDefect[i]+=coefficient*membership*(power_==1 ? 1.0 : 2.0*q);
+    }
+    if(ownsDirectDerivatives()) {
+      for(unsigned a=0; a<anchors_.size(); ++a) {
+        double rest=coefficient*reduction;
+        for(unsigned b=0; b<anchors_.size(); ++b) {
+          if(b!=a) {
+            rest*=factors[b];
+          }
+        }
+        const Vector gradient=(rest*slopes[a])*displacements[a];
+        derivatives[i]-=gradient;
+        derivatives[anchors_[a]]+=gradient;
+        virial-=Tensor(gradient,displacements[a]);
+      }
+    }
+  }
+  if(power_!=0) {
+    addAssignmentDerivatives(assignment,byDefect,derivatives,virial);
+  }
   finalize(value,derivatives,virial);
 }
 
