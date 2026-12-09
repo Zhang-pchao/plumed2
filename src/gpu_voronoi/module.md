@@ -82,7 +82,10 @@ support. Ignoring the second condition is not valid.
 
 The host maintains epoch cell lists and monitors displacement each evaluation.
 For an epoch radius R and maximum per-atom displacement s, a local list is used
-only if r_min + 2/kappa + 4s + guard < R. Otherwise that column uses all centers.
+only if r_min + 2/kappa + 4s + guard < R. Otherwise the epoch search scans all
+centers to obtain the nearest distance. For R > 0, either search retains only
+centers within r_min + 2/kappa + 4s + guard of the assigned atom at the epoch
+origin. Each distance can move by at most 2s before the next rebuild.
 Lists are sorted by center index; reverse incidence is sorted by assigned index.
 Storage is proportional to the candidate incidence, which can become quadratic
 on full fallback. Box changes or displacement beyond the skin rebuild the epoch.

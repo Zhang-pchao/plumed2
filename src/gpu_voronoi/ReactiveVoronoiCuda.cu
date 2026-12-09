@@ -1124,23 +1124,26 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
           inspect();
           // Omitted centers are at least radius away at the epoch. Relative motion
           // can reduce an omitted-vs-nearest distance gap by at most 4*skin.
-          if(local && first+2/data_.kappa+4*skin+guard<radius) {
+          row.local=local && first+2/data_.kappa+4*skin+guard<radius;
+          if(row.local) {
             second=std::min(second,radius);
-            // The same coverage bound proves that centers outside the sphere
-            // cannot enter support anywhere in this epoch. Keep center order.
-            size_t kept=0;
-            for(size_t p=0; p<candidates.size(); ++p) {
-              if(candidateDistances[p]<radius) {
-                candidates[kept++]=candidates[p];
-              }
-            }
-            candidates.resize(kept);
-            row.local=true;
           } else {
             candidates.resize(nc);
             std::iota(candidates.begin(),candidates.end(),0);
             inspect();
-            row.local=false;
+          }
+          if(local) {
+            // Each distance can change by 2*skin before the epoch expires.
+            // A gap above 2/kappa + 4*skin excludes this site throughout
+            // the epoch, even if finding the nearest site took a full scan.
+            const double limit=first+2/data_.kappa+4*skin+guard;
+            size_t kept=0;
+            for(size_t p=0; p<candidates.size(); ++p) {
+              if(candidateDistances[p]<=limit) {
+                candidates[kept++]=candidates[p];
+              }
+            }
+            candidates.resize(kept);
           }
           row.owner=owner;
           row.first=first;

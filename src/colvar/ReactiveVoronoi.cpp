@@ -2239,11 +2239,12 @@ demonstrates a useful speed/accuracy tradeoff for the target system.
 `SCORE=LINEAR ASSIGNMENT=ENTMAX15`, with complete candidate coverage and a
 single MPI rank. The skin is a positive length. Orthorhombic PBC and NOPBC
 are supported; changing any box element rebuilds the certificate epoch.
-The complete center pool establishes each assigned atom's nearest and
-second-nearest distances. An exactly saturated weight may be reused only
+Each assigned atom's epoch stores its nearest distance and a conservative
+lower bound on the second-nearest distance. An exactly saturated weight may be reused only
 while the original distance gap minus `2/KAPPA` exceeds twice the sum of
 that atom's displacement and the largest center displacement, with a
-floating-point guard. All other columns are evaluated against all centers.
+floating-point guard. Other columns are normalized over a complete set of
+possible competitors.
 Coordinates are checked on every evaluation, including same-step trials and
 rejected moves. Atom identities are the immutable action atom lists; atoms
 can exchange chemical roles without changing the lists. This option does
@@ -2253,9 +2254,11 @@ These certificates optimize an existing CV definition; they do not change
 its values or derivatives. `CERTIFICATE_SKIN` affects rebuild work only.
 Certified mode does not allocate the full center/assigned neighbor list.
 With `CERTIFICATE_RADIUS>0`, a sparse cell index proposes candidates. A
-column is accepted only if its nearest distance plus `2/KAPPA` and a
-floating-point guard is strictly smaller than the radius. Otherwise all
-centers are scanned. The radius controls work, not the mathematical CV;
+CPU query is accepted when the current nearest distance plus `2/KAPPA` and a
+floating-point guard is strictly smaller than the radius. The CUDA epoch query
+adds four times the skin to cover all steps before the next rebuild. Failed
+queries scan all centers. After either CUDA search with a positive radius,
+only candidates within the certified epoch bound are retained. The radius controls work, not the mathematical CV;
 omitted centers are proven outside Entmax support. Bins are rebuilt from
 current coordinates and periodic duplicate bins are visited only once.
 Certificate margins also account for the distance lower bound on omitted
