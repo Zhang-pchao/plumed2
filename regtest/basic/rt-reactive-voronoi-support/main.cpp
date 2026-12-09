@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <stdexcept>
 #include <string>
@@ -24,7 +25,12 @@ Result evaluate(const std::vector<double>& positions, const std::string& options
   p.cmd("setNatoms",&natoms);
   p.cmd("setTimestep",&dt);
   p.cmd("init");
-  p.cmd("readInputLine",("v: VORONOI_DISTANCE BACKEND=CPU KAPPA=3 "+options).c_str());
+  const bool useCuda=std::getenv("PLUMED_TEST_VORONOI_CUDA") && options.find("CHORD_PAIR")==std::string::npos;
+  if(useCuda) {
+    p.cmd("readInputLine","LOAD MODULE=gpu_voronoi");
+  }
+  const std::string backend=useCuda ? "CUDA" : "CPU";
+  p.cmd("readInputLine",("v: VORONOI_DISTANCE BACKEND="+backend+" KAPPA=3 "+options).c_str());
   p.cmd("readInputLine","b: BIASVALUE ARG=v");
   p.cmd("setStep",&step);
   p.cmd("setPositions",positions.data());
@@ -54,6 +60,13 @@ int main() {
       if(offset>0 && !(std::abs(full.forces[9])>1.e-8)) {
         throw std::runtime_error("lost the reference force on a shared hydrogen");
       }
+      // For this cross group the assigned-atom derivative differs only by
+      // the chosen distance kernel, including at rounded unit occupancy.
+      const Result chord=evaluate(x,options+pair+"REDUCTION=CHORD_PAIR");
+      const double pi=std::acos(-1.0);
+      const double arc=20.0*std::sin(7.0*pi/20.0)/pi;
+      const double chordDistance=std::hypot(arc,0.01)-0.01;
+      near(chord.forces[9],full.forces[9]*chordDistance/7.0,1.e-13);
       near(sparse.value,full.value,1.e-13);
       for(unsigned i=0; i<x.size(); ++i) {
         near(sparse.forces[i],full.forces[i],1.e-13);
