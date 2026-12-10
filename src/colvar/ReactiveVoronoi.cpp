@@ -3247,8 +3247,10 @@ void VoronoiDistance::calculateFourier(const Assignment& assignment) {
     }
     prefactor[axis]=lengthSquared/(4*pi*pi);
   }
+  // The squared mode amplitude is invariant under a common phase rotation.
+  const Vector origin=getPosition(0);
   for(unsigned i=0; i<centers_.size(); ++i) {
-    const Vector fractional=getPbc().realToScaled(getPosition(i));
+    const Vector fractional=getPbc().realToScaled(getPosition(i)-origin);
     for(unsigned axis=0; axis<3; ++axis) {
       // Reduce phases before trig evaluation; no discontinuous image enters the observable.
       const double angle=2*pi*(fractional[axis]-std::nearbyint(fractional[axis]));
@@ -3298,6 +3300,12 @@ void VoronoiDistance::calculateFourier(const Assignment& assignment) {
 
 void VoronoiDistance::calculateDipole(const Assignment& assignment) {
   const auto defect=defects(assignment);
+  // In a neutral pool the origin drops out of the moment and its derivatives.
+  const Vector origin=getPosition(0);
+  std::vector<Vector> displacements(centers_.size());
+  for(unsigned i=0; i<centers_.size(); ++i) {
+    displacements[i]=getPosition(i)-origin;
+  }
   Vector reference;
   if(pbc_) {
     const auto box=getPbc().getBox();
@@ -3317,7 +3325,8 @@ void VoronoiDistance::calculateDipole(const Assignment& assignment) {
       }
       double cosine=0.0, sine=0.0;
       for(unsigned i=0; i<centers_.size(); ++i) {
-        const double angle=2*pi*getPosition(i)[axis]/box(axis,axis);
+        const double phase=displacements[i][axis]/box(axis,axis);
+        const double angle=2*pi*(phase-std::nearbyint(phase));
         cosine+=std::fabs(defect[i])*std::cos(angle);
         sine+=std::fabs(defect[i])*std::sin(angle);
       }
@@ -3327,10 +3336,11 @@ void VoronoiDistance::calculateDipole(const Assignment& assignment) {
       reference[axis]=box(axis,axis)*std::atan2(sine,cosine)/(2*pi);
     }
   }
-  std::vector<Vector> displacements(centers_.size());
   Vector dipole;
   for(unsigned i=0; i<centers_.size(); ++i) {
-    displacements[i]=pbc_ ? pbcDistance(reference,getPosition(i)) : getPosition(i);
+    if(pbc_) {
+      displacements[i]=pbcDistance(reference,displacements[i]);
+    }
     dipole+=defect[i]*displacements[i];
   }
   const double squared=dipole.modulo2();

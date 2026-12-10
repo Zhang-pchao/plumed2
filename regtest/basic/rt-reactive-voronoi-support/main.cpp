@@ -77,6 +77,29 @@ int main() {
     }
   }
 
+  // All coordinates are dyadic so adding the large common shift is exact.
+  const std::vector<double> compact{1,2,1, 2.75,2.25,1.25, 3,3.5,1.75, 4.125,2.625,1.875,
+                                    1.625,2.125,1.25, 2.25,2.25,1.25, 3.375,2.875,1.5,
+                                    3.75,2.5,1.75, 2.5,2.75,1.5};
+  auto shifted=compact;
+  for(unsigned i=0; i<shifted.size(); ++i) {
+    shifted[i]+=(i%3==1 ? -1. : 1.)*std::ldexp(1.,32);
+  }
+  for(const std::string assignment: {"ASSIGNMENT=SOFTMAX","KSV"}) {
+    for(const std::string reduction: {"DIPOLE","DIPOLE NOPBC","FOURIER"}) {
+      const auto options=assignment+" CENTERS=1-4 ASSIGNED=5-9 GROUP1=1-4 REFERENCE=1,2,1,1 REDUCTION="+reduction;
+      const Result base=evaluate(compact,options);
+      const Result moved=evaluate(shifted,options);
+      near(base.value,moved.value,1.e-12);
+      for(unsigned i=0; i<shifted.size(); ++i) {
+        near(base.forces[i],moved.forces[i],1.e-12);
+      }
+      for(unsigned i=0; i<9; ++i) {
+        near(base.virial[i],moved.virial[i],1.e-12);
+      }
+    }
+  }
+
   const auto tiny=evaluate({1,2,2, 3,2,2, 1,2.2,2, 3,2.2,2},
                            "KSV NOPBC CENTERS=1,2 ASSIGNED=3,4 GROUP1=1,2 "
                            "REFERENCE=0.99999999997089617,1.00000000002910383 REDUCTION=DIPOLE DIPOLE_EPS=1");

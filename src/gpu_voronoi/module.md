@@ -148,6 +148,27 @@ Atom groups, reference occupancies, coordination power/coefficients and OPES
 parameters remain chemical-model inputs and must be supplied explicitly.
 Without `KSV`, existing Softmax/CPU/pair defaults are unchanged.
 
+Choose the assignment on the Voronoi actions first. It sets the occupancies
+and defects used by all three actions. Then choose a reduction on
+`VORONOI_DISTANCE` to specify which function of those defects to measure.
+
+| Distance reduction | Assignment | Geometry and purpose |
+| --- | --- | --- |
+| `PAIR` | Softmax or Entmax15 | Full signed sum of distances within one group or between two disjoint groups. |
+| `SPARSE_PAIR` | Entmax15 | Same pair observable and derivatives, evaluated over force-active sites. |
+| `CHORD_PAIR` | Softmax or Entmax15 | Grouped smooth periodic chord metric. Requires PBC and CPU. |
+| `FOURIER` | Softmax or Entmax15 | First axial charge harmonics of a complete neutral periodic pool. Multiple ion pairs can cancel. |
+| `DIPOLE` | Softmax or Entmax15 | Regularized dipole magnitude of a complete neutral pool. With NOPBC use consistent images. The orthorhombic circular-reference form can jump at an image change. |
+
+A two-coordinate bias can take a solute protonation signal from
+`VORONOI_COORDINATION` and a separation signal from `VORONOI_DISTANCE`.
+To use a common proton assignment, give both the same assignment settings
+and center/assigned atom lists.
+For global linear KSV the distance reduction defaults to `SPARSE_PAIR`.
+A switch from full to exact sparse evaluation at fixed Entmax settings preserves
+the observable. A change of assignment or distance metric requires separate
+bias calibration and a bias history for the new coordinates.
+
 The provisional backend heuristic selects CPU below 4096 centers and AUTO
 otherwise. AUTO checks capability, not measured speed. An explicit BACKEND
 always wins. CPU uses skin 0.2 Angstrom and radius 2.5 Angstrom. CUDA/AUTO uses
