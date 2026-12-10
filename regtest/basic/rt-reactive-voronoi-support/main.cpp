@@ -49,7 +49,43 @@ void near(double a, double b, double tolerance) {
   }
 }
 
+void checkDipoleImages() {
+  const std::string pool="KSV CENTERS=1-4 ASSIGNED=5-8 GROUP1=1-4 REFERENCE=0,0,2,2 REDUCTION=DIPOLE";
+  for(const double offset: {-1.e-8,1.e-8}) {
+    const double x=15.+offset;
+    const std::vector<double> positions{x,7,7, 2.8,7,7, 5,7,7, 7.2,7,7,
+                                        x,7.1,7, 2.8,7.1,7, 5,7.1,7, 7.2,7.1,7};
+    for(const bool periodic: {true,false}) {
+      const Result result=evaluate(positions,periodic ? pool : pool+" NOPBC");
+      // Only the first center changes image. Its hydrogen remains fully assigned.
+      const double moment=5.6+offset-(periodic && offset>0 ? 20. : 0.);
+      const double norm=std::hypot(moment,1.e-6);
+      near(result.value,norm-1.e-6,1.e-11);
+      near(result.forces[0]+result.forces[12],-moment/norm,1.e-11);
+      near(result.virial[0],moment*moment/norm,1.e-10);
+    }
+  }
+
+  // The |q|-weighted circular reference of two antipodal defects is undefined.
+  const std::string pair="KSV CENTERS=1,2 ASSIGNED=3,4 GROUP1=1,2 REFERENCE=0,2 REDUCTION=DIPOLE";
+  for(const double offset: {-1.e-6,1.e-6}) {
+    const double x=11.+offset;
+    const Result result=evaluate({1,2,2, x,2,2, 1,2.1,2, x,2.1,2},pair);
+    near(result.value,std::hypot(10.-std::abs(offset),1.e-6)-1.e-6,1.e-10);
+  }
+  try {
+    evaluate({1,2,2, 11,2,2, 1,2.1,2, 11,2.1,2},pair);
+  } catch(const std::exception& error) {
+    if(std::string(error.what()).find("circular charge center is degenerate")!=std::string::npos) {
+      return;
+    }
+    throw;
+  }
+  throw std::runtime_error("periodic dipole accepted a degenerate circular reference");
+}
+
 int main() {
+  checkDipoleImages();
   const std::string pair=" CENTERS=1-3 ASSIGNED=4,5 REFERENCE=1,0,0 GROUP1=1 GROUP2=3 ";
   for(const std::string options: {"KSV","ASSIGNMENT=ENTMAX15"}) {
     for(const double offset: {-1.e-9,1.e-9,1.e-7}) {

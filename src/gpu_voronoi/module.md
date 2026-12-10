@@ -169,6 +169,13 @@ A switch from full to exact sparse evaluation at fixed Entmax settings preserves
 the observable. A change of assignment or distance metric requires separate
 bias calibration and a bias history for the new coordinates.
 
+For larger systems, tune the execution controls (`BACKEND`, certificate radius
+and skin) against the complete MD step at fixed assignment and reduction.
+The radius controls candidate search with exact fallback. Changing `KAPPA`
+or switching Softmax to Entmax15 changes the assignment and its derivatives.
+CHORD_PAIR, FOURIER and DIPOLE each change the measured quantity; their cost
+and sampling value need separate comparisons.
+
 The provisional backend heuristic selects CPU below 4096 centers and AUTO
 otherwise. AUTO checks capability, not measured speed. An explicit BACKEND
 always wins. CPU uses skin 0.2 Angstrom and radius 2.5 Angstrom. CUDA/AUTO uses
@@ -186,17 +193,47 @@ queue, and builds topology on expiry. CPU ignores this device implementation
 choice and retains the same exact native certificates. This option does not
 change the CV or remove the host interface; its performance must be measured.
 
-Example (input coordinates and parameters in Angstrom):
+### Tutorial: biasing proton transfer between two waters
+
+This five-frame driver example requires the OPES module. Oxygen atoms 1 and
+4 each have a reference occupancy of two. Hydrogen 3 moves between them;
+every hydrogen competes for both centers. Bias two scalar coordinates:
+`activity` sums the squared defects, while `separation` sums the signed
+pair contributions. In this example the oxygen separation is 4 angstroms.
+When the hydrogen is shared equally, the defects are -0.5 and +0.5, giving
+activity 0.5 and separation 1 angstrom. After transfer they are -1 and +1,
+giving activity 2 and separation 4 angstroms.
 
 ```plumed
 UNITS LENGTH=A
-sa: VORONOI_COORDINATION CENTERS=1,4 ASSIGNED=2,3,5,6 REFERENCE=2 POWER=2 KSV
-sd: VORONOI_DISTANCE CENTERS=1,4 ASSIGNED=2,3,5,6 REFERENCE=2 GROUP1=1,4 KSV
+activity: VORONOI_COORDINATION CENTERS=1,4 ASSIGNED=2,3,5,6 REFERENCE=2 POWER=2 KSV
+separation: VORONOI_DISTANCE CENTERS=1,4 ASSIGNED=2,3,5,6 REFERENCE=2 GROUP1=1,4 KSV
+bias: OPES_METAD ARG=activity,separation TEMP=300 PACE=2 SIGMA=0.3,0.5 BARRIER=10
+PRINT ARG=activity,separation,bias.nker FILE=COLVAR FMT=%12.6f STRIDE=1
 ```
 
-Use `BACKEND=CUDA` on both actions to explicitly select a qualified GPU.
-Use the same assignment/implementation options to share their assignment cache.
+Run the supplied input and XYZ trajectory from the source checkout:
 
+```sh
+cd regtest/opes/rt-voronoi-water
+plumed driver --plumed plumed.dat --ixyz transfer.xyz --length-units A --box 20,20,20 --timestep 0.001
+```
+
+Read the first two CV columns of `COLVAR` on the outward and return legs.
+The center distances and bias settings are chosen for this short replay.
+Calibrate widths, deposition interval and barrier for the intended dynamics.
+
+To verify exact sparse evaluation, use the same frames and add
+`REDUCTION=PAIR` to the KSV distance action. To compare assignments, replace
+`KSV` on **both** actions by `ASSIGNMENT=SOFTMAX SCORE=LINEAR KAPPA=3`;
+use the full `PAIR` reduction and start a fresh bias. The five frames test the coordinate definitions and
+bias wiring; free-energy estimates require sampled trajectories.
+
+For a solute in water,
+select the solute centers with `SELECT` and `POWER=1` to measure their net
+defect. Use disjoint `GROUP1` and `GROUP2` for the solute-water distance term
+and a separate within-solute pair sum if the intended coordinate includes it.
+Keep the full competing center and transferable hydrogen pools on each action.
 
 ## Measured KSV execution selection
 

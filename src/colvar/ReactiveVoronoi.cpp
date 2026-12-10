@@ -2816,7 +2816,8 @@ cannot report complete derivative support, SPARSE_PAIR evaluates all selected pa
 GROUP1 must contain every CENTER, GROUP2 must be absent and the pool must be
 neutral by construction. Under orthorhombic PBC, r_ref is the circular mean
 weighted by abs(q_i), as in arXiv:2610.13265, equations 10-11. A degenerate
-circular mean is rejected. Without PBC the ordinary neutral dipole is used.
+circular mean is rejected, for example when a single equal and opposite pair
+lies half a box length apart along one periodic axis. Without PBC the ordinary neutral dipole is used.
 The derivatives of the common reference cancel by neutrality on a fixed
 minimum-image branch. The regularized norm has zero slope at D=0. This does
 not remove minimum-image branch discontinuities or multipair cancellation;
@@ -3004,6 +3005,11 @@ VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
     }
   }
   finishSetup("VORONOI_DISTANCE");
+  if(reduction_=="DIPOLE" && pbc_) {
+    warning("Periodic DIPOLE is a diagnostic: a charged center changing its minimum image can cause "
+            "a finite jump, and a degenerate circular charge center is undefined. "
+            "Avoid biasing trajectories across these boundaries.");
+  }
   if(reduction_=="FOURIER" || reduction_=="DIPOLE") {
     log.printf("  %s reduction over %u centers\n",reduction_.c_str(),unsigned(centers_.size()));
   } else {
