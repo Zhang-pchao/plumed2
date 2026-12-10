@@ -1,0 +1,161 @@
+#include "plumed/wrapper/Plumed.h"
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+struct Result {
+  double value=0;
+  std::vector<double> forces;
+  std::array<double,9> virial{};
+};
+
+Result evaluate(const std::vector<double>& positions, const std::string& options) {
+  PLMD::Plumed p;
+  int natoms=positions.size()/3, step=0;
+  double dt=0.001;
+  std::array<double,9> box{{20,0,0,0,20,0,0,0,20}};
+  std::vector<double> masses(natoms,1.0);
+  Result result;
+  result.forces.resize(positions.size());
+  p.cmd("setNatoms",&natoms);
+  p.cmd("setTimestep",&dt);
+  p.cmd("init");
+  const bool useCuda=std::getenv("PLUMED_TEST_VORONOI_CUDA") && options.find("CHORD_PAIR")==std::string::npos;
+  if(useCuda) {
+    p.cmd("readInputLine","LOAD MODULE=gpu_voronoi");
+  }
+  const std::string backend=useCuda ? "CUDA" : "CPU";
+  p.cmd("readInputLine",("v: VORONOI_DISTANCE BACKEND="+backend+" KAPPA=3 "+options).c_str());
+  p.cmd("readInputLine","b: BIASVALUE ARG=v");
+  p.cmd("setStep",&step);
+  p.cmd("setPositions",positions.data());
+  p.cmd("setBox",box.data());
+  p.cmd("setMasses",masses.data());
+  p.cmd("setForces",result.forces.data());
+  p.cmd("setVirial",result.virial.data());
+  p.cmd("calc");
+  p.cmd("getBias",&result.value);
+  return result;
+}
+
+void near(double a, double b, double tolerance) {
+  if(!(std::abs(a-b)<=tolerance)) {
+    throw std::runtime_error("distance reduction mismatch");
+  }
+}
+
+void checkDipoleImages() {
+  const std::string pool="KSV CENTERS=1-4 ASSIGNED=5-8 GROUP1=1-4 REFERENCE=0,0,2,2 REDUCTION=DIPOLE";
+  for(const double offset: {-1.e-8,1.e-8}) {
+    const double x=15.+offset;
+    const std::vector<double> positions{x,7,7, 2.8,7,7, 5,7,7, 7.2,7,7,
+                                        x,7.1,7, 2.8,7.1,7, 5,7.1,7, 7.2,7.1,7};
+    for(const bool periodic: {true,false}) {
+      const Result result=evaluate(positions,periodic ? pool : pool+" NOPBC");
+      // Only the first center changes image. Its hydrogen remains fully assigned.
+      const double moment=5.6+offset-(periodic && offset>0 ? 20. : 0.);
+      const double norm=std::hypot(moment,1.e-6);
+      near(result.value,norm-1.e-6,1.e-11);
+      near(result.forces[0]+result.forces[12],-moment/norm,1.e-11);
+      near(result.virial[0],moment*moment/norm,1.e-10);
+    }
+  }
+
+  // The |q|-weighted circular reference of two antipodal defects is undefined.
+  const std::string pair="KSV CENTERS=1,2 ASSIGNED=3,4 GROUP1=1,2 REFERENCE=0,2 REDUCTION=DIPOLE";
+  for(const double offset: {-1.e-6,1.e-6}) {
+    const double x=11.+offset;
+    const Result result=evaluate({1,2,2, x,2,2, 1,2.1,2, x,2.1,2},pair);
+    near(result.value,std::hypot(10.-std::abs(offset),1.e-6)-1.e-6,1.e-10);
+  }
+  try {
+    evaluate({1,2,2, 11,2,2, 1,2.1,2, 11,2.1,2},pair);
+  } catch(const std::exception& error) {
+    if(std::string(error.what()).find("circular charge center is degenerate")!=std::string::npos) {
+      return;
+    }
+    throw;
+  }
+  throw std::runtime_error("periodic dipole accepted a degenerate circular reference");
+}
+
+int main() {
+  checkDipoleImages();
+  const std::string pair=" CENTERS=1-3 ASSIGNED=4,5 REFERENCE=1,0,0 GROUP1=1 GROUP2=3 ";
+  for(const std::string options: {"KSV","ASSIGNMENT=ENTMAX15"}) {
+    for(const double offset: {-1.e-9,1.e-9,1.e-7}) {
+      // On the shared side, the dominant weight can round to one while dq/dx is nonzero.
+      std::vector<double> x{1,2,2, 3,2,2, 8,2,2, 2-1./3+offset,2,2, 8.25,2,2};
+      const Result full=evaluate(x,options+pair+"REDUCTION=PAIR");
+      const Result sparse=evaluate(x,options+pair+"REDUCTION=SPARSE_PAIR");
+      if(offset>0 && !(std::abs(full.forces[9])>1.e-8)) {
+        throw std::runtime_error("lost the reference force on a shared hydrogen");
+      }
+      // For this cross group the assigned-atom derivative differs only by
+      // the chosen distance kernel, including at rounded unit occupancy.
+      const Result chord=evaluate(x,options+pair+"REDUCTION=CHORD_PAIR");
+      const double pi=std::acos(-1.0);
+      const double arc=20.0*std::sin(7.0*pi/20.0)/pi;
+      const double chordDistance=std::hypot(arc,0.01)-0.01;
+      near(chord.forces[9],full.forces[9]*chordDistance/7.0,1.e-13);
+      near(sparse.value,full.value,1.e-13);
+      for(unsigned i=0; i<x.size(); ++i) {
+        near(sparse.forces[i],full.forces[i],1.e-13);
+      }
+      for(unsigned i=0; i<9; ++i) {
+        near(sparse.virial[i],full.virial[i],1.e-13);
+      }
+    }
+  }
+
+  // All coordinates are dyadic so adding the large common shift is exact.
+  const std::vector<double> compact{1,2,1, 2.75,2.25,1.25, 3,3.5,1.75, 4.125,2.625,1.875,
+                                    1.625,2.125,1.25, 2.25,2.25,1.25, 3.375,2.875,1.5,
+                                    3.75,2.5,1.75, 2.5,2.75,1.5};
+  auto shifted=compact;
+  for(unsigned i=0; i<shifted.size(); ++i) {
+    shifted[i]+=(i%3==1 ? -1. : 1.)*std::ldexp(1.,32);
+  }
+  for(const std::string assignment: {"ASSIGNMENT=SOFTMAX","KSV"}) {
+    for(const std::string reduction: {"DIPOLE","DIPOLE NOPBC","FOURIER"}) {
+      const auto options=assignment+" CENTERS=1-4 ASSIGNED=5-9 GROUP1=1-4 REFERENCE=1,2,1,1 REDUCTION="+reduction;
+      const Result base=evaluate(compact,options);
+      const Result moved=evaluate(shifted,options);
+      near(base.value,moved.value,1.e-12);
+      for(unsigned i=0; i<shifted.size(); ++i) {
+        near(base.forces[i],moved.forces[i],1.e-12);
+      }
+      for(unsigned i=0; i<9; ++i) {
+        near(base.virial[i],moved.virial[i],1.e-12);
+      }
+    }
+  }
+
+  const auto tiny=evaluate({1,2,2, 3,2,2, 1,2.2,2, 3,2.2,2},
+                           "KSV NOPBC CENTERS=1,2 ASSIGNED=3,4 GROUP1=1,2 "
+                           "REFERENCE=0.99999999997089617,1.00000000002910383 REDUCTION=DIPOLE DIPOLE_EPS=1");
+  near(tiny.value,std::ldexp(1.,-69),1.e-32);
+
+  const std::string pool="KSV CENTERS=1-4 ASSIGNED=5-8 GROUP1=1-4 REFERENCE=0,2,2,0 REDUCTION=";
+  std::array<double,2> chord{};
+  for(unsigned frame=0; frame<2; ++frame) {
+    const double right=7.+2.*frame;
+    std::vector<double> x{5,5,5, right,5,5, 5,12,5, right,12,5,
+                          5,5,5.15, right,5,5.15, 5,12,5.15, right,12,5.15};
+    const auto fourier=evaluate(x,pool+"FOURIER");
+    near(fourier.value,0.,1.e-25);
+    for(double force: fourier.forces) {
+      near(force,0.,1.e-12);
+    }
+    chord[frame]=evaluate(x,pool+"CHORD_PAIR").value;
+  }
+  if(!(chord[1]-chord[0]>1.)) {
+    throw std::runtime_error("chord pair lost the change in separation");
+  }
+  std::ofstream("output")<<"PASS support boundaries and distance reductions\n";
+}

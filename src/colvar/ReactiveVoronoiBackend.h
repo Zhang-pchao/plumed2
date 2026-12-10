@@ -58,6 +58,22 @@ public:
   virtual void backward(const double* sensitivity, double* derivatives, double* virial) = 0;
 };
 
+/// Optional exact Entmax15 capability. Epoch topology is host-built; assignment,
+/// support and contracted derivatives run on the device.
+class ReactiveVoronoiEntmaxBackend {
+public:
+  virtual ~ReactiveVoronoiEntmaxBackend() = default;
+  virtual void forwardEntmax(const double*, const Pbc&, bool, double,
+                             double skin, double radius, double blockLength, bool events, bool deviceMonitor) = 0;
+  virtual void activeCenters(std::vector<unsigned>&) const = 0;
+  virtual std::string statistics() const = 0;
+};
+
+/// activeCenters() includes every member of every non-singleton support,
+/// including a dominant positive weight that rounded to one in FP64.
+/// A separate type allows older Entmax extensions to use the full pair fallback.
+class ReactiveVoronoiExactSupportBackend : public ReactiveVoronoiEntmaxBackend {};
+
 /// Optional capability of an assignment backend. The two selections are stored
 /// consecutively; firstSize == selection.size() requests unique within-group pairs.
 class ReactiveVoronoiDistanceBackend {

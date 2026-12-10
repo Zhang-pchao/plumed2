@@ -57,3 +57,261 @@ sensitivities, coordinate derivatives and virial. Small groups use the host pair
 and direct position terms run on the CPU. PLUMED receives the positions
 and returns the forces through host memory, so each step pays for a round trip of the data: for small selections the CPU
 backend can be faster. Choose the backend with matched numerical checks and timings of the actual workload, and see [PLUMED with GPU-resident MD codes](gpu-resident.md) for when a GPU action pays in a run with a GPU-resident MD code.
+
+## Experimental KSV Entmax15 backend
+
+With a separately installed backend, load `gpu_voronoi` before the first
+GPU-backed action, as in the example above. This also applies to the KSV
+preset. To run unchanged inputs from a built-in installation, the upstream
+`PLUMED_AUTOLOAD=1` setting loads installed extensions at startup. CPU-only
+inputs do not require the GPU module.
+
+The same actions also accept `ASSIGNMENT=ENTMAX15 SCORE=LINEAR BACKEND=CUDA`.
+This is an explicit experimental choice: neither the default assignment nor the
+default backend changes. `CERTIFIED CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS=3`
+enables exact candidate coverage and temporal reuse (lengths in the action's units).
+`CERTIFICATE_BLOCK_LENGTH=3` additionally enables two-level block certificates;
+zero, the default, retains individual certificates.
+
+The GPU evaluates the Entmax threshold and compact support, occupancies,
+derivative-support flags, block/per-assigned-atom certificates, and contracted
+coordinate/box derivatives in double precision. Pair reduction receives compact
+active center groups; its existing size threshold decides between CPU and GPU.
+An active center has a nonzero defect **or** a nonzero assignment derivative
+support. Ignoring the second condition is not valid.
+
+The host maintains epoch cell lists and monitors displacement each evaluation.
+For an epoch radius R and maximum per-atom displacement s, a local list is used
+only if r_min + 2/kappa + 4s + guard < R. Otherwise the epoch search scans all
+centers to obtain the nearest distance. For R > 0, either search retains only
+centers within r_min + 2/kappa + 4s + guard of the assigned atom at the epoch
+origin. Each distance can move by at most 2s before the next rebuild.
+Lists are sorted by center index; reverse incidence is sorted by assigned index.
+Storage is proportional to the candidate incidence, which can become quadratic
+on full fallback. Box changes or displacement beyond the skin rebuild the epoch.
+Block membership is fixed within an epoch, so crossing a block boundary is safe.
+No future-time event queue, fixed reaction region, weight tolerance, or
+approximate force caching is used.
+
+Within an epoch, singleton reuse requires a positive distance-gap margin greater
+than twice the sum of center and assigned displacement bounds, with a rounding
+guard. A separate separation bound prevents reuse across invalid coincident
+geometry. Failed blocks descend to per-column tests and exact current support
+evaluation. Active columns always recompute current weights and derivatives.
+
+Noncertified CUDA Entmax is a complete-reference path and rebuilds topology each
+evaluation; it is intended for qualification, not performance.
+The current GPU path supports one MPI rank and orthorhombic PBC or NOPBC.
+Gaussian scores remain CPU-only. NLIST is not accepted with Entmax: use the
+certified coverage mechanism instead of a hard-cutoff probability map.
+
+Entmax changes the observable relative to Softmax and can have exact
+zero-gradient regions. Backend agreement does not establish sampling quality.
+In particular, a larger kappa can increase sparsity while removing bias-force
+response. Benchmark the full MD workload and validate physical state coverage.
+
+### Displacement-budget events (optional)
+
+Add CERTIFICATE_EVENTS with CERTIFIED to use the same exact event scheduler
+on CPU and CUDA. Each epoch assigns a displacement budget
+min((gap_margin-guard)/4, (owner_separation-guard-epsilon)/2).
+A fully certifiable spatial block shares its minimum budget; mixed blocks descend
+to individual events. Events are sorted once. The maximum observed epoch
+displacement is monotone, and expired columns stay in a compact active work list
+until the next epoch. GPU expensive assignment work is launched only for that list.
+Frozen columns retain exact integer occupancies and zero assignment derivatives.
+
+This is a queue in observed-displacement space, not a prediction of future MD
+time. O(N) coordinate validity and displacement monitoring, occupancy gathering,
+and output transfer remain. It does not imply that the whole MD step touches
+only a reaction region. The option is experimental and disabled by default;
+compare against the independent full-reference and per-column paths.
+
+### Exact broad-phase reuse
+
+Assigned atoms in the same spatial cell reuse its sorted neighboring-cell query
+within an epoch. After the epoch coverage bound passes, candidates outside the
+radius sphere are removed as well: their distance is at least R at the epoch,
+so the existing 4*skin bound proves zero support throughout that epoch.
+This changes neither the normalization nor the candidate-fallback condition.
+The CPU path similarly reuses cell queries within one coordinate evaluation;
+its current-coordinate proof is applied before removing radial noncandidates.
+
+### Opt-in KSV preset and device monitoring
+
+`KSV` on the existing `VORONOI_COORDINATION`, `VORONOI_DISTANCE`, and
+`VORONOI_POSITION` actions selects linear Entmax15, kappa 3 inverse Angstrom,
+exact spatial certificates, block grouping, monotone expiry events, and CUDA
+displacement monitoring when a CUDA backend is selected.
+`VORONOI_DISTANCE` selects `SPARSE_PAIR` unless a reduction is supplied.
+Atom groups, reference occupancies, coordination power/coefficients and OPES
+parameters remain chemical-model inputs and must be supplied explicitly.
+Without `KSV`, existing Softmax/CPU/pair defaults are unchanged.
+
+Choose the assignment on the Voronoi actions first. It sets the occupancies
+and defects used by all three actions. Then choose a reduction on
+`VORONOI_DISTANCE` to specify which function of those defects to measure.
+
+| Distance reduction | Assignment | Geometry and purpose |
+| --- | --- | --- |
+| `PAIR` | Softmax or Entmax15 | Full signed sum of distances within one group or between two disjoint groups. |
+| `SPARSE_PAIR` | Entmax15 | Same pair observable and derivatives, evaluated over force-active sites. |
+| `CHORD_PAIR` | Softmax or Entmax15 | Grouped smooth periodic chord metric. Requires PBC and CPU. |
+| `FOURIER` | Softmax or Entmax15 | First axial charge harmonics of a complete neutral periodic pool. Multiple ion pairs can cancel. |
+| `DIPOLE` | Softmax or Entmax15 | Regularized dipole magnitude of a complete neutral pool. With NOPBC use consistent images. The orthorhombic circular-reference form can jump at an image change. |
+
+A two-coordinate bias can take a solute protonation signal from
+`VORONOI_COORDINATION` and a separation signal from `VORONOI_DISTANCE`.
+To use a common proton assignment, give both the same assignment settings
+and center/assigned atom lists.
+For global linear KSV the distance reduction defaults to `SPARSE_PAIR`.
+A switch from full to exact sparse evaluation at fixed Entmax settings preserves
+the observable. A change of assignment or distance metric requires separate
+bias calibration and a bias history for the new coordinates.
+
+For larger systems, tune the execution controls (`BACKEND`, certificate radius
+and skin) against the complete MD step at fixed assignment and reduction.
+The radius controls candidate search with exact fallback. Changing `KAPPA`
+or switching Softmax to Entmax15 changes the assignment and its derivatives.
+CHORD_PAIR, FOURIER and DIPOLE each change the measured quantity; their cost
+and sampling value need separate comparisons.
+
+The provisional backend heuristic selects CPU below 4096 centers and AUTO
+otherwise. AUTO checks capability, not measured speed. An explicit BACKEND
+always wins. CPU uses skin 0.2 Angstrom and radius 2.5 Angstrom. CUDA/AUTO uses
+0.35 and 3.5 Angstrom below 4096 centers; at 4096 or more centers it uses
+1.0 and 6.0 Angstrom to amortize host epoch rebuilds. Block length is 3 Angstrom. These physical
+values are converted to input length units; natural units require explicit
+options instead of the preset. Explicit numerical parameters override the
+preset and retain their usual units. Incompatible assignment/score fails.
+These are water-calibrated candidate settings, not universal optimal defaults.
+
+`CERTIFICATE_DEVICE` optionally moves displacement and coordinate-scale checks
+to CUDA. All atoms are checked each evaluation; only block summaries return to
+the host. The host still selects epoch rebuilds and advances the monotone event
+queue, and builds topology on expiry. CPU ignores this device implementation
+choice and retains the same exact native certificates. This option does not
+change the CV or remove the host interface; its performance must be measured.
+
+### Tutorial: biasing proton transfer between two waters
+
+This five-frame driver example requires the OPES module. Oxygen atoms 1 and
+4 each have a reference occupancy of two. Hydrogen 3 moves between them;
+every hydrogen competes for both centers. Bias two scalar coordinates:
+`activity` sums the squared defects, while `separation` sums the signed
+pair contributions. In this example the oxygen separation is 4 angstroms.
+When the hydrogen is shared equally, the defects are -0.5 and +0.5, giving
+activity 0.5 and separation 1 angstrom. After transfer they are -1 and +1,
+giving activity 2 and separation 4 angstroms.
+
+```plumed
+UNITS LENGTH=A
+activity: VORONOI_COORDINATION CENTERS=1,4 ASSIGNED=2,3,5,6 REFERENCE=2 POWER=2 KSV
+separation: VORONOI_DISTANCE CENTERS=1,4 ASSIGNED=2,3,5,6 REFERENCE=2 GROUP1=1,4 KSV
+bias: OPES_METAD ARG=activity,separation TEMP=300 PACE=2 SIGMA=0.3,0.5 BARRIER=10
+PRINT ARG=activity,separation,bias.nker FILE=COLVAR FMT=%12.6f STRIDE=1
+```
+
+Run the supplied input and XYZ trajectory from the source checkout:
+
+```sh
+cd regtest/opes/rt-voronoi-water
+plumed driver --plumed plumed.dat --ixyz transfer.xyz --length-units A --box 20,20,20 --timestep 0.001
+```
+
+Read the first two CV columns of `COLVAR` on the outward and return legs.
+The center distances and bias settings are chosen for this short replay.
+Calibrate widths, deposition interval and barrier for the intended dynamics.
+
+To verify exact sparse evaluation, use the same frames and add
+`REDUCTION=PAIR` to the KSV distance action. To compare assignments, replace
+`KSV` on **both** actions by `ASSIGNMENT=SOFTMAX SCORE=LINEAR KAPPA=3`;
+use the full `PAIR` reduction and start a fresh bias. The five frames test the coordinate definitions and
+bias wiring; free-energy estimates require sampled trajectories.
+
+For a solute in water,
+select the solute centers with `SELECT` and `POWER=1` to measure their net
+defect. Use disjoint `GROUP1` and `GROUP2` for the solute-water distance term
+and a separate within-solute pair sum if the intended coordinate includes it.
+Keep the full competing center and transferable hydrogen pools on each action.
+
+## Measured KSV execution selection
+
+The center-count rule in the bare KSV preset is a fallback heuristic, not a
+measurement of the current machine. BACKEND=AUTO discovers support; it does not
+mean the fastest backend. For performance-sensitive runs, measure the complete
+MD engine, including PLUMED, CV derivatives and bias application, before choosing
+explicit execution options. A static-coordinate kernel benchmark omits epoch
+rebuilds and engine data transfers.
+
+The source-tree helper scripts/ksv_calibrate.py selects from a qualified,
+paired measurement table and writes a separate plumed.dat, environment.sh and
+selection.json. It does not launch MD or modify the original input. For example:
+
+    python scripts/ksv_calibrate.py --measurements trials.json --plumed original.dat --output calibrated
+
+Use schema 1 with an identity object containing chemical_signature,
+hardware_signature, runtime_signature, input_sha256 (SHA-256 of original.dat),
+and protocol. Each candidate repeats this identity and contains name, options,
+environment, validation, and trials. Set baseline to the candidate retained when
+differences are inconclusive. The only options accepted are BACKEND (CPU/CUDA),
+CERTIFICATE_SKIN, CERTIFICATE_RADIUS, and CERTIFICATE_BLOCK_LENGTH. Environment
+may set PLUMED_NUM_THREADS and OMP_WAIT_POLICY. Certificate lengths use the
+measured input's units.
+
+Each trials entry has a shared pair identifier and positive ms_per_step from
+the complete engine. At least three matched pairs are required. Validation has
+status=PASS, max_abs_cv_error and max_abs_derivative_virial_error against the
+same complete CV definition; the selector rejects candidates above 1e-8 and
+1e-7 respectively. Record the actual reference, frame selection, derivative
+units and checks outside this small table as part of the measurement evidence.
+These absolute limits are engineering gates, not scientific error estimates.
+Only a gain in every pair and at least 5% median improvement changes the
+baseline. This is a conservative finite screen, not a statistical proof of an
+optimum. Single-line KSV actions are required for unambiguous input rewriting.
+
+Keep kappa, score, assignment, groups, distance reduction, OPES settings, model,
+initial state, and timestep fixed throughout execution calibration. Increasing
+kappa changes the chemical CV and can create zero-gradient plateaus; it must
+not be used as an automatic speed adjustment during sampling. A new hardware,
+model, shape/density, or chemistry regime warrants a new calibration. The
+selected configuration is frozen before production and is reproducible from
+the recorded identities. No in-trajectory controller or hidden bias adaptation
+is introduced.
+
+CUDA Entmax logs include inclusive host wall-time counters for forward,
+monitoring, epoch construction, event scheduling, distance rows and backward
+derivatives. Epoch, monitor and event times are parts of forward, and CUDA/API
+wait times can overlap nested timers; do not add them as independent costs.
+The `finish_seconds` counter measures the host call that waits for a queued
+forward pass, copies occupancy and checks the device status. It can include
+work that was launched earlier. Shared actions can print statistics for the
+same backend. Count that backend once. The counters add no CUDA synchronization.
+
+
+## Transforming a signed pair-distance observable
+
+Do not assume that a charge-weighted pair reduction under periodic
+minimum-image distances is nonnegative. A shifted logarithm such as
+log((sd+a)/b) is undefined when sd is at or below -a. This can produce
+non-finite bias inputs even while atomic coordinates are still finite.
+Choose a smooth transform defined across the observable's actual range,
+and validate its forces, rather than clipping negative values.
+
+For example, with sd expressed in Angstrom:
+
+    st: CUSTOM ARG=sd FUNC=asinh(x/0.10) PERIODIC=NO
+
+Its derivative is 1/sqrt(0.10^2+sd^2). The scale is a physical sampling
+choice, not an execution-tuning parameter. Changing the transform changes
+the biased coordinate; start an appropriate new bias rather than reading
+a state file built for a different transform. The rt-signed-asinh regression
+checks values, bias energy and analytical forces on both sides of zero,
+including negative values outside the domain of the shifted logarithm.
+
+The Entmax CUDA backend prepares certified topology on the host. Independent
+assigned columns can use the number of threads configured for PLUMED during
+an epoch rebuild. Sorted neighborhoods and column ordering remain unchanged,
+including for complete-support fallback. The first invalid column is reported
+in input order. Thread settings apply to other PLUMED work as well; benchmark
+whole MD steps within the CPUs allocated to the process before increasing them.
