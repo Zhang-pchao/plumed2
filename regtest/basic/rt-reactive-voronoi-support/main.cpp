@@ -173,7 +173,27 @@ void checkPeriodicDistances() {
   }
 }
 
+// Atom 7 has n equidistant owners, while atom 8 belongs to center 6.
+// The two x-directed scores have opposite slopes, so dp_1/dx_7=3/sqrt(n).
+void checkEqualCompetitors() {
+  const std::string options="KSV NOPBC CENTERS=1-6 ASSIGNED=7,8 GROUP1=1 GROUP2=6 REFERENCE=0 REDUCTION=PAIR";
+  for(unsigned n=2; n<=5; ++n) {
+    std::vector<double> x{1,0,0, -1,0,0, 0,1,0, 0,-1,0, 0,0,1, 5,0,0, 0,0,0, 5,0.1,0};
+    // Move all other competitors beyond the exact support threshold.
+    for(unsigned i=3*n; i<15; ++i) {
+      x[i]*=2;
+    }
+    const auto result=evaluate(x,options);
+    const double force=12./std::sqrt(double(n));
+    near(result.value,-4./n,1.e-11);
+    near(result.forces[18],force,1.e-11);
+    // The MD interface returns the strain derivative of the applied bias.
+    near(result.virial[0],force*(1.-2./n)-4./n,1.e-11);
+  }
+}
+
 int main() {
+  checkEqualCompetitors();
   checkPeriodicDistances();
   checkDipoleImages();
   checkDipoleRegularizer();
