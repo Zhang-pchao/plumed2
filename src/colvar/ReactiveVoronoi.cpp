@@ -317,12 +317,12 @@ public:
 void SoftVoronoiBase::registerCommonKeywords(Keywords& keys) {
   keys.add("atoms","CENTERS","Atoms that receive the smooth assignment");
   keys.add("atoms","ASSIGNED","Atoms that are distributed over CENTERS");
-  keys.add("optional","KAPPA","Positive sharpness in inverse length units; required for SCORE=LINEAR");
+  keys.add("optional","KAPPA","Positive sharpness in inverse length units; required for SCORE=LINEAR unless KSV supplies the default");
   keys.add("compulsory","SCORE","LINEAR","Distance score: LINEAR or GAUSSIAN");
   keys.add("optional","ASSIGNMENT","Probability map: SOFTMAX (legacy default) or ENTMAX15 (KSV preset)");
   keys.addFlag("KSV",false,"Opt-in physical-unit-aware Entmax15 preset with exact spatial and temporal certificates; legacy defaults are unchanged without this flag");
   keys.add("optional","CERTIFICATE_BLOCK_LENGTH","Positive spatial block length for two-level saturation certificates; zero disables; requires CERTIFIED");
-  keys.add("optional","CERTIFICATE_RADIUS","Initial local support radius in length units; zero (default) scans all centers; requires CERTIFIED");
+  keys.add("optional","CERTIFICATE_RADIUS","Initial local support radius in length units; zero (default without KSV) scans all centers; requires CERTIFIED");
   keys.addFlag("CERTIFICATE_EVENTS",false,"Use observed-displacement expiry events for exact certificates; requires CERTIFIED");
   keys.addFlag("CERTIFICATE_DEVICE",false,"Compute CUDA displacement monitoring on the device; requires CERTIFIED; CPU keeps its native monitor");
   keys.addFlag("CERTIFIED",false,"Use exact saturation certificates for LINEAR ENTMAX15 assignments");
@@ -2341,15 +2341,18 @@ numerical derivative of the selected definition.
 
 ## Shared and CUDA assignment backends
 
-BACKEND=CPU is the default. Compatible actions in one PLUMED instance share
-geometry and, for equal KAPPA, weights and occupancies.  Use NO_SHARE with
-BACKEND=CPU to obtain an independent CPU reference.
+Without KSV the default is BACKEND=CPU. KSV selects CPU below 4096 centers
+and AUTO otherwise, unless BACKEND is explicit. To share weights and
+occupancies, match the ordered atom lists, probability map, score parameters,
+backend and search settings. REFERENCE can differ between actions.
+Use NO_SHARE with BACKEND=CPU for an independent calculation.
 
 The CUDA backend (for NVIDIA GPUs, and for AMD GPUs through HIP) is in the optional
 [gpu_voronoi](module_gpu_voronoi.md) module.
 BACKEND=CUDA explicitly requests CUDA. BACKEND=AUTO selects CUDA if the
-backend is available and supports the calculation, and otherwise uses CPU. The log shows the
-selected backend. CUDA supports one MPI rank per PLUMED instance with
+backend is available and supports the calculation. CPU fallback requires a
+valid CPU input. In particular, KSV uses CERTIFIED and requires one MPI
+rank and axis-aligned orthorhombic PBC or NOPBC on either backend. CUDA supports one MPI rank per PLUMED instance with
 axis-aligned orthorhombic PBC or NOPBC. CUDA NLIST reuses the CPU-built candidate list and
 applies the same cutoff at each evaluation. Large VORONOI_DISTANCE pair sums and their direct derivatives use the GPU.
 Small pair sums, other scalar reductions and OPES run on the CPU. The CUDA sums are done in a fixed order,
@@ -2364,11 +2367,12 @@ Choose a backend using matched numerical checks and workload timings.
 
 ## CPU parallelism and practical scaling
 
-The exact calculation evaluates $N_{\mathrm{centers}}
+The dense Softmax calculation evaluates $N_{\mathrm{centers}}
 N_{\mathrm{assigned}}$ pairs per step.  For water with every O in CENTERS
-and every H in ASSIGNED, this is $2N_{\mathrm{water}}^2$.  Exact mode
-therefore remains quadratic even when it is parallel: additional CPU workers
-reduce elapsed time but do not change the asymptotic cost.
+and every H in ASSIGNED, this is $2N_{\mathrm{water}}^2$.  For LINEAR
+Entmax15, CERTIFIED can instead prove zero support and skip candidates
+without changing the assignment. A failed bound triggers a full search.
+Worst-case work can still grow quadratically.
 
 The pair, normalization, occupancy, and derivative loops use OpenMP when it is
 available.  Set the PLUMED and OpenMP thread counts to the CPU cores allocated
@@ -2384,12 +2388,12 @@ Benchmark 1, 2, 4, and 8 threads on the same frames because small candidate
 lists can spend more time entering parallel regions than doing pair work, and
 large lists can become limited by memory bandwidth.  Avoid CPU
 oversubscription.  With BACKEND=CPU, the CV runs on the CPU even if the MD
-force field runs on the GPU.  For CPU evaluation, MPI partitions pairs by
+force field runs on the GPU.  For CPU Softmax, MPI partitions pairs by
 default.  SERIAL is a debugging flag that repeats the calculation on each
 rank.
 
-For large systems, a converged NLIST is the only option here that reduces the
-number of retained assignment pairs.  NL_CUTOFF controls truncation accuracy,
+For Softmax, NLIST can reduce the candidate count by truncating the assignment.
+NL_CUTOFF controls truncation accuracy,
 whereas NL_STRIDE controls how often membership is rebuilt.  Start with
 NL_STRIDE=1, converge NL_CUTOFF against exact values and derivatives, and only
 then test a larger stride against the maximum atomic displacement between

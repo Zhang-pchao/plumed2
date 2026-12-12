@@ -10,11 +10,17 @@ q: VORONOI_COORDINATION CENTERS=1,2 ASSIGNED=3,4 KAPPA=5 REFERENCE=1 POWER=2 BAC
 PRINT ARG=q FILE=COLVAR
 ```
 
-`BACKEND=CUDA` (also on AMD GPUs) requires this backend, and stops with an error when it is not available, there is no GPU,
-or the calculation is not supported; `BACKEND=AUTO` uses it when it can, and otherwise uses the CPU and writes the reason
-in the log; `BACKEND=CPU` (the default) never uses it. The calculations supported by the GPU are those with one MPI rank per PLUMED instance,
-an orthorhombic box or no PBC, with all the assignments or with NLIST; AUTO uses the CPU for triclinic boxes and with
-more than one MPI rank.
+Use `BACKEND=CPU` for an independent host implementation or `BACKEND=CUDA`
+to require the GPU backend (including HIP builds). `BACKEND=AUTO` tries the
+GPU and logs a CPU fallback when the requested calculation supports one.
+It does not time the alternatives. Without `KSV` the default is CPU.
+
+GPU assignment requires one MPI rank per PLUMED instance and axis-aligned
+orthorhombic PBC or `NOPBC`. Softmax can fall back to the CPU with multiple
+ranks or a triclinic box. Entmax15 always requires one rank and excludes
+`NLIST`. Certified Entmax15, including `KSV`, requires the same box geometry
+on the CPU as on the GPU. An AUTO fallback keeps the requested certificate
+settings. Individual distance reductions can impose further restrictions.
 
 ## Installation
 
@@ -85,7 +91,7 @@ This is an explicit experimental choice: neither the default assignment nor the
 default backend changes. `CERTIFIED CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS=3`
 enables exact candidate coverage and temporal reuse (lengths in the action's units).
 `CERTIFICATE_BLOCK_LENGTH=3` additionally enables two-level block certificates;
-zero, the default, retains individual certificates.
+zero (the default without `KSV`) retains individual certificates.
 
 The GPU evaluates the Entmax threshold and compact support, occupancies,
 derivative-support flags, block/per-assigned-atom certificates, and contracted
@@ -138,7 +144,7 @@ Frozen columns retain exact integer occupancies and zero assignment derivatives.
 This is a queue in observed-displacement space, not a prediction of future MD
 time. O(N) coordinate validity and displacement monitoring, occupancy gathering,
 and output transfer remain. It does not imply that the whole MD step touches
-only a reaction region. The option is experimental and disabled by default;
+only a reaction region. The option is experimental and enabled by the `KSV` preset;
 compare against the independent full-reference and per-column paths.
 
 ### Exact broad-phase reuse
@@ -158,8 +164,9 @@ its current-coordinate proof is applied before removing radial noncandidates.
 exact spatial certificates, block grouping, monotone expiry events, and CUDA
 displacement monitoring when a CUDA backend is selected.
 `VORONOI_DISTANCE` selects `SPARSE_PAIR` unless a reduction is supplied.
-Atom groups, reference occupancies, coordination power/coefficients and OPES
-parameters remain chemical-model inputs and must be supplied explicitly.
+Supply `CENTERS`, `ASSIGNED`, `REFERENCE` and the action-specific groups.
+For `VORONOI_COORDINATION`, `POWER=1` and unit coefficients are the defaults.
+Choose the observable and the bias parameters for the reaction of interest.
 Without `KSV`, existing Softmax/CPU/pair defaults are unchanged.
 
 Choose the assignment on the Voronoi actions first. It sets the occupancies
