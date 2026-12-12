@@ -443,11 +443,13 @@ protected:
   deviceBuffer<double> normalization_;
   deviceBuffer<double> sensitivity_;
   deviceBuffer<double> mean_;
+  // Preserve the complete index order, including changes in sparse active sets.
+  std::vector<unsigned> uploadedSelection_;
   deviceBuffer<unsigned> distanceSelection_;
   deviceBuffer<DistanceRow> distanceRows_;
   deviceBuffer<double> derivatives_;
+  pinnedBuffer<double> hostGradientAndVirial_;
   deviceBuffer<double> virialPartials_;
-  deviceBuffer<double> virial_;
   deviceBuffer<unsigned long long> invalid_;
   // pinned host copies of occupancy and invalid, written by the queued forward pass
   // (a copy to pageable memory would wait for the kernel)
@@ -480,12 +482,26 @@ protected:
     normalization_.resize(numAssigned_);
     sensitivity_.resize(numCenters_);
     mean_.resize(numAssigned_);
-    derivatives_.resize(3*numAtoms);
+    derivatives_.resize(3*numAtoms+9);
     virialPartials_.resize(9*static_cast<size_t>(numAssigned_));
-    virial_.resize(9);
     invalid_.resize(1);
+    hostGradientAndVirial_.resize(3*numAtoms+9);
     hostOccupancy_.resize(numCenters_);
     hostInvalid_.resize(1);
+  }
+
+  void finishBackward(double* derivatives, double* virial) {
+    // Both outputs finish on the same stream. Stage one contiguous transfer so
+    // that pageable output arrays do not force separate host waits.
+    const size_t nderiv=3*(static_cast<size_t>(numCenters_)+numAssigned_);
+    CUDAHELPERS::reducePartials<double><<<9,CUDAHELPERS::reducePartialsThreads,0,stream_>>>(
+      virialPartials_.data(),numAssigned_,derivatives_.data()+nderiv);
+    cudaCheck(cudaGetLastError(),"backward kernels");
+    cudaCheck(cudaMemcpyAsync(hostGradientAndVirial_.data(),derivatives_.data(),(nderiv+9)*sizeof(double),
+                              cudaMemcpyDeviceToHost,stream_),"copy derivatives and virial");
+    cudaCheck(cudaStreamSynchronize(stream_),"cudaStreamSynchronize");
+    std::copy_n(hostGradientAndVirial_.data(),nderiv,derivatives);
+    std::copy_n(hostGradientAndVirial_.data()+nderiv,9,virial);
   }
 
   // queues the forward pass, finishForward waits for it
@@ -643,11 +659,16 @@ public:
                     const std::vector<double>& defects, std::vector<DistanceRow>& rows) override {
     HostWallTimer timer(distanceSeconds_);
     CUDAHELPERS::deviceGuard guard(device_);
-    distanceSelection_.resize(selection.size());
     distanceRows_.resize(selection.size());
     rows.resize(selection.size());
-    cudaCheck(cudaMemcpyAsync(distanceSelection_.data(),selection.data(),selection.size()*sizeof(unsigned),
-                              cudaMemcpyHostToDevice,stream_),"copy distance groups");
+    const bool selectionChanged=uploadedSelection_!=selection;
+    if(selectionChanged) {
+      // Growing the device buffer can discard the previous selection.
+      uploadedSelection_.clear();
+      distanceSelection_.resize(selection.size());
+      cudaCheck(cudaMemcpyAsync(distanceSelection_.data(),selection.data(),selection.size()*sizeof(unsigned),
+                                cudaMemcpyHostToDevice,stream_),"copy distance groups");
+    }
     // The backward pass uploads its own sensitivity before it reads this buffer.
     cudaCheck(cudaMemcpyAsync(sensitivity_.data(),defects.data(),defects.size()*sizeof(double),
                               cudaMemcpyHostToDevice,stream_),"copy defects");
@@ -659,6 +680,9 @@ public:
     cudaCheck(cudaMemcpyAsync(hostInvalid_.data(),invalid_.data(),sizeof(unsigned long long),
                               cudaMemcpyDeviceToHost,stream_),"copy distance status");
     cudaCheck(cudaStreamSynchronize(stream_),"cudaStreamSynchronize");
+    if(selectionChanged) {
+      uploadedSelection_=selection;
+    }
     if(hostInvalid_[0]!=noFailure) {
       throw std::runtime_error("a GROUP1-GROUP2 center distance is zero or non-finite");
     }
@@ -666,7 +690,6 @@ public:
 
   void backward(const double* sensitivity, double* derivatives, double* virial) override {
     CUDAHELPERS::deviceGuard guard(device_);
-    const size_t numAtoms=static_cast<size_t>(numCenters_)+numAssigned_;
     cudaCheck(cudaMemcpyAsync(sensitivity_.data(),sensitivity,numCenters_*sizeof(double),
                               cudaMemcpyHostToDevice,stream_),"cudaMemcpyAsync");
     // every derivative and component of the virial is written by the kernels
@@ -677,14 +700,7 @@ public:
       backwardAssignedKernel<denseThreads,false><<<numAssigned_,denseThreads,0,stream_>>>(data_);
       backwardCenterKernel<denseThreads,false><<<numCenters_,denseThreads,0,stream_>>>(data_);
     }
-    CUDAHELPERS::reducePartials<double><<<9,CUDAHELPERS::reducePartialsThreads,0,stream_>>>(
-      virialPartials_.data(),numAssigned_,virial_.data());
-    cudaCheck(cudaGetLastError(),"backward kernels");
-    cudaCheck(cudaMemcpyAsync(derivatives,derivatives_.data(),3*numAtoms*sizeof(double),
-                              cudaMemcpyDeviceToHost,stream_),"cudaMemcpyAsync");
-    cudaCheck(cudaMemcpyAsync(virial,virial_.data(),9*sizeof(double),
-                              cudaMemcpyDeviceToHost,stream_),"cudaMemcpyAsync");
-    cudaCheck(cudaStreamSynchronize(stream_),"cudaStreamSynchronize");
+    finishBackward(derivatives,virial);
   }
 };
 
@@ -930,7 +946,10 @@ __global__ void entmaxBackwardCenters(EntmaxData d) {
     return;
   }
   double gradient[3]= {};
-  for(int q=d.base.centerOffsets[c]; q<d.base.centerOffsets[c+1]; ++q) {
+  // Only centers in multi-site support can receive an assignment force.
+  // Still overwrite every output, including newly inactive centers.
+  const int end=d.active[c] ? d.base.centerOffsets[c+1] : d.base.centerOffsets[c];
+  for(int q=d.base.centerOffsets[c]; q<end; ++q) {
     const int p=d.centerEntries[q];
     for(int i=0; i<3; ++i) {
       gradient[i]-=d.pairDerivatives[3*p+i];
@@ -974,6 +993,7 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
   unsigned long forwardCalls_=0;
   double forwardSeconds_=0.0, epochSeconds_=0.0, monitorSeconds_=0.0, eventSeconds_=0.0;
   bool useEvents_=false;
+  bool clearPairDerivatives_=true;
   colvar::ReactiveVoronoiCertificateEvents events_;
   deviceBuffer<int> workColumns_;
   pinnedBuffer<int> hostWorkColumns_;
@@ -1443,6 +1463,7 @@ public:
     entmax_.support=support_.data();
     entmax_.supportCount=supportCount_.data();
     entmax_.pairDerivatives=pairDerivatives_.data();
+    clearPairDerivatives_=true;
     entmax_.active=active_.data();
     if(!deviceMonitor) {
       cudaCheck(cudaMemcpyAsync(positions_.data(),x,3*atoms*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax positions");
@@ -1484,15 +1505,15 @@ public:
     }
     CUDAHELPERS::deviceGuard guard(device_);
     cudaCheck(cudaMemcpyAsync(sensitivity_.data(),sensitivity,numCenters_*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax sensitivities");
-    cudaCheck(cudaMemsetAsync(pairDerivatives_.data(),0,3*pairs_*sizeof(double),stream_),"clear Entmax pair derivatives");
+    // All consumers of this forward pass use the same support. Each
+    // contraction overwrites every supported entry, even for zero sensitivity.
+    if(clearPairDerivatives_) {
+      cudaCheck(cudaMemsetAsync(pairDerivatives_.data(),0,3*pairs_*sizeof(double),stream_),"clear Entmax pair derivatives");
+      clearPairDerivatives_=false;
+    }
     entmaxBackwardAssigned<<<entmax_.scatter ? numAssigned_ : (numAssigned_+127)/128,entmax_.scatter ? 32 : 128,0,stream_>>>(entmax_);
     entmaxBackwardCenters<<<entmax_.scatter ? numCenters_ : (numCenters_+127)/128,entmax_.scatter ? 32 : 128,0,stream_>>>(entmax_);
-    CUDAHELPERS::reducePartials<double><<<9,CUDAHELPERS::reducePartialsThreads,0,stream_>>>(
-      virialPartials_.data(),numAssigned_,virial_.data());
-    cudaCheck(cudaGetLastError(),"Entmax backward kernels");
-    cudaCheck(cudaMemcpyAsync(derivatives,derivatives_.data(),3*(numCenters_+numAssigned_)*sizeof(double),cudaMemcpyDeviceToHost,stream_),"Entmax derivatives");
-    cudaCheck(cudaMemcpyAsync(virial,virial_.data(),9*sizeof(double),cudaMemcpyDeviceToHost,stream_),"Entmax virial");
-    cudaCheck(cudaStreamSynchronize(stream_),"wait Entmax backward");
+    finishBackward(derivatives,virial);
   }
 };
 
