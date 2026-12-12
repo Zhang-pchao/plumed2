@@ -86,6 +86,14 @@ public:
                             const std::vector<double>& defects, std::vector<Row>& rows) = 0;
 };
 
+/// An optional extension. Older distance backends retain their existing
+/// vtable and use the host chord sum with their own assignment derivatives.
+class ReactiveVoronoiChordBackend : public ReactiveVoronoiDistanceBackend {
+public:
+  virtual void chordRows(const std::vector<unsigned>& selection, unsigned firstSize,
+                         const std::vector<double>& defects, double epsilon, std::vector<Row>& rows) = 0;
+};
+
 using ReactiveVoronoiBackendFactory = std::unique_ptr<ReactiveVoronoiBackend>(*)(int centers,
                                       int assigned, int device);
 using ReactiveVoronoiBackendRegister = RegisterBase<ReactiveVoronoiBackendFactory>;

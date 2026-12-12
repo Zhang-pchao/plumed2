@@ -2877,9 +2877,10 @@ Here s are fractional coordinates and a are cell vectors. CHORD_EPS is positive
 and defaults to 0.01 in the current length units. The reduction is smooth across
 cell images and at coincident center positions. It has analytical atomic and
 cell derivatives, requires PBC, and supports nonneutral pools and disjoint
-groups. The chord sum runs on the CPU. BACKEND=CUDA or BACKEND=AUTO can
-offload assignment and its derivatives subject to the usual backend and cell
-restrictions. The assignment itself must also be smooth along the sampled path. Entmax excludes sites with both zero defect and zero derivative
+groups. BACKEND=CUDA or BACKEND=AUTO can offload assignment and its
+derivatives subject to the usual backend and cell restrictions. Large pair
+sums can also run on the GPU in axis-aligned orthorhombic cells. Small sums
+and extensions without chord support use the same chord metric on the CPU. The assignment itself must also be smooth along the sampled path. Entmax excludes sites with both zero defect and zero derivative
 support. The pair loop remains quadratic in participating sites, unlike the full-pool FOURIER
 reduction. For orthogonal cells and separations small relative to the cell,
 the chord approaches Euclidean distance (apart from the regularizer).
@@ -2906,7 +2907,8 @@ class VoronoiDistance : public SoftVoronoiBase {
   double chordEpsilon_=1e-2;
   // Keep the original group boundary even when filtering empties GROUP2.
   unsigned selectPairs(const Assignment&,const std::vector<double>&,std::vector<unsigned>&) const;
-  void calculateChordPair(const Assignment&);
+  void calculateChordPair(const Assignment&, const std::vector<double>&,
+                          const std::vector<unsigned>&, unsigned);
   void calculateFourier(const Assignment&);
   void calculateDipole(const Assignment&);
   std::uint64_t pairCount_=0;
@@ -3071,10 +3073,6 @@ unsigned VoronoiDistance::selectPairs(const Assignment& assignment,
 
 void VoronoiDistance::calculate() {
   const Assignment& assignment=calculateAssignment();
-  if(reduction_=="CHORD_PAIR") {
-    calculateChordPair(assignment);
-    return;
-  }
   if(reduction_=="FOURIER") {
     calculateFourier(assignment);
     return;
@@ -3084,11 +3082,6 @@ void VoronoiDistance::calculate() {
     return;
   }
   const std::vector<double> defect=defects(assignment);
-  std::vector<double> derivativeByDefect(centers_.size(),0.0);
-  std::vector<Vector> derivatives(getNumberOfAtoms());
-  Tensor virial;
-  double value=0.0;
-
   std::vector<unsigned> selected;
   const unsigned first=selectPairs(assignment,defect,selected);
   const bool within=firstSize_==selection_.size();
@@ -3098,9 +3091,30 @@ void VoronoiDistance::calculate() {
   // Amortize the GPU launch and the partial results returned for each center.
   // A highly asymmetric cross group has little pair work per returned row.
   const auto minGpuPairs=1024ULL+4ULL*selection_.size();
-  if(reducer && gpuPairs>=minGpuPairs) {
+  const bool useDevice=reducer && gpuPairs>=minGpuPairs;
+  ReactiveVoronoiChordBackend* chord=nullptr;
+  if(reduction_=="CHORD_PAIR") {
+    if(useDevice && chordEpsilon_>=std::sqrt(std::numeric_limits<double>::min()) &&
+        chordEpsilon_<=std::sqrt(std::numeric_limits<double>::max())) {
+      chord=dynamic_cast<ReactiveVoronoiChordBackend*>(reducer);
+    }
+    if(!chord) {
+      calculateChordPair(assignment,defect,selected,first);
+      return;
+    }
+  }
+  std::vector<double> derivativeByDefect(centers_.size(),0.0);
+  std::vector<Vector> derivatives(getNumberOfAtoms());
+  Tensor virial;
+  double value=0.0;
+
+  if(useDevice) {
     try {
-      reducer->distanceRows(selected,first,defect,rows_);
+      if(chord) {
+        chord->chordRows(selected,first,defect,chordEpsilon_,rows_);
+      } else {
+        reducer->distanceRows(selected,first,defect,rows_);
+      }
     } catch(const std::exception& failure) {
       error(std::string(failure.what())+" step="+std::to_string(getStep()));
     }
@@ -3168,8 +3182,9 @@ static double periodicDistance(double squared, double norm, double epsilon) {
   return squared/(norm+epsilon);
 }
 
-void VoronoiDistance::calculateChordPair(const Assignment& assignment) {
-  const auto defect=defects(assignment);
+void VoronoiDistance::calculateChordPair(const Assignment& assignment,
+    const std::vector<double>& defect,
+    const std::vector<unsigned>& selected, unsigned first) {
   const auto& box=getPbc().getBox();
   const auto& inverse=getPbc().getInvBox();
   const double pi=std::acos(-1.0);
@@ -3193,8 +3208,6 @@ void VoronoiDistance::calculateChordPair(const Assignment& assignment) {
   double value=0.0;
   const bool within=firstSize_==selection_.size();
   const bool directOwner=ownsDirectDerivatives();
-  std::vector<unsigned> selected;
-  const unsigned first=selectPairs(assignment,defect,selected);
   Vector cellWeights;
   for(unsigned row=0; row<first; ++row) {
     const unsigned i=selected[row];

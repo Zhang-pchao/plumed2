@@ -367,8 +367,9 @@ using DistanceRow = colvar::ReactiveVoronoiDistanceBackend::Row;
 // Each warp owns one center. Visit each pair from both endpoints to gather
 // derivatives without floating-point atomics. Only its first endpoint tallies
 // the value and virial. Keep the input orientation even at a half-box tie.
+template<bool chord>
 __global__ void distanceRowsKernel(Data data, const unsigned* selection, int firstSize,
-                                   int count, const double* defects, DistanceRow* rows) {
+                                   int count, const double* defects, DistanceRow* rows, double epsilon) {
   const int row=blockIdx.x;
   const unsigned center=selection[row];
   const bool within=(firstSize==count);
@@ -383,6 +384,37 @@ __global__ void distanceRowsKernel(Data data, const unsigned* selection, int fir
     const unsigned partner=selection[other];
     const unsigned i=first ? center : partner;
     const unsigned k=first ? partner : center;
+    if constexpr(chord) {
+      // In an orthorhombic box the chord on an axis is L sin(pi s)/pi.
+      // Its derivative is cos(pi s). At fixed fractional coordinates only
+      // the three diagonal strains change the cell-vector lengths.
+      constexpr double pi=3.14159265358979323846;
+      double arc[3], cosine[3], squared=0;
+      for(int axis=0; axis<3; ++axis) {
+        const double dx=data.positions[3*k+axis]-data.positions[3*i+axis];
+        const double s=__dmul_rn(dx,data.inverseBox[axis]);
+        double sine;
+        sincos(pi*(s-nearbyint(s)),&sine,&cosine[axis]);
+        arc[axis]=data.box[axis]*sine/pi;
+        squared+=arc[axis]*arc[axis];
+      }
+      const double norm=sqrt(squared+epsilon*epsilon);
+      const double length=squared/(norm+epsilon);
+      const double product=defects[i]*defects[k];
+      sum.sensitivity-=length*defects[partner];
+      if(first) {
+        sum.value-=product*length;
+      }
+      for(int axis=0; axis<3; ++axis) {
+        const double scaled=product*arc[axis]/norm;
+        const double gradient=scaled*cosine[axis];
+        sum.gradient[axis]+=first ? gradient : -gradient;
+        if(first) {
+          sum.virial[4*axis]+=scaled*arc[axis];
+        }
+      }
+      continue;
+    }
     double displacement[3], squared=0;
     for(int axis=0; axis<3; ++axis) {
       double dx=data.positions[3*k+axis]-data.positions[3*i+axis];
@@ -427,7 +459,7 @@ __global__ void distanceRowsKernel(Data data, const unsigned* selection, int fir
 }
 
 class ReactiveVoronoiCuda : public colvar::ReactiveVoronoiBackend,
-  public colvar::ReactiveVoronoiDistanceBackend {
+  public colvar::ReactiveVoronoiChordBackend {
 protected:
   /// Declared first, so that it is destroyed last: the destructor enters it, so
   /// that the buffers are freed on their GPU, and the GPU of the caller is given
@@ -657,6 +689,17 @@ public:
 
   void distanceRows(const std::vector<unsigned>& selection, unsigned firstSize,
                     const std::vector<double>& defects, std::vector<DistanceRow>& rows) override {
+    evaluateRows<false>(selection,firstSize,defects,0.0,rows);
+  }
+
+  void chordRows(const std::vector<unsigned>& selection, unsigned firstSize,
+                 const std::vector<double>& defects, double epsilon, std::vector<DistanceRow>& rows) override {
+    evaluateRows<true>(selection,firstSize,defects,epsilon,rows);
+  }
+
+  template<bool chord>
+  void evaluateRows(const std::vector<unsigned>& selection, unsigned firstSize,
+                    const std::vector<double>& defects, double epsilon, std::vector<DistanceRow>& rows) {
     HostWallTimer timer(distanceSeconds_);
     CUDAHELPERS::deviceGuard guard(device_);
     distanceRows_.resize(selection.size());
@@ -672,8 +715,8 @@ public:
     // The backward pass uploads its own sensitivity before it reads this buffer.
     cudaCheck(cudaMemcpyAsync(sensitivity_.data(),defects.data(),defects.size()*sizeof(double),
                               cudaMemcpyHostToDevice,stream_),"copy defects");
-    distanceRowsKernel<<<selection.size(),neighborThreads,0,stream_>>>(
-      data_,distanceSelection_.data(),firstSize,selection.size(),sensitivity_.data(),distanceRows_.data());
+    distanceRowsKernel<chord><<<selection.size(),neighborThreads,0,stream_>>>(
+      data_,distanceSelection_.data(),firstSize,selection.size(),sensitivity_.data(),distanceRows_.data(),epsilon);
     cudaCheck(cudaGetLastError(),"distance rows kernel");
     cudaCheck(cudaMemcpyAsync(rows.data(),distanceRows_.data(),rows.size()*sizeof(DistanceRow),
                               cudaMemcpyDeviceToHost,stream_),"copy distance rows");

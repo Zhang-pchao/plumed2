@@ -52,8 +52,10 @@ sums are done in a fixed order (no atomic additions of floating-point numbers), 
 PLUMED can start the assignment as soon as its dependencies are ready. Set `PLUMED_LAUNCH=no` to start it when the action
 is reached (see [the page on actions](actions.md)). The derivatives are evaluated when the action is reached in either case.
 
-For large PAIR and SPARSE_PAIR groups, one warp per selected center evaluates its pair contributions to the value, defect
-sensitivities, coordinate derivatives and virial. Small groups and all CHORD_PAIR groups use the host pair loop. OPES, coordination reductions
+For large PAIR, SPARSE_PAIR and CHORD_PAIR groups, one warp per selected center evaluates its pair contributions to the value, defect
+sensitivities, coordinate derivatives and virial. Small groups use the host pair loop.
+For CHORD_PAIR, extensions without chord support and regularizers outside the
+safe squaring range also use the CPU chord sum. OPES, coordination reductions
 and direct position terms run on the CPU. PLUMED receives the positions
 and returns the forces through host memory, so each step pays for a round trip of the data: for small selections the CPU
 backend can be faster. Choose the backend with matched numerical checks and timings of the actual workload, and see [PLUMED with GPU-resident MD codes](gpu-resident.md) for when a GPU action pays in a run with a GPU-resident MD code.
@@ -156,7 +158,7 @@ and defects used by all three actions. Then choose a reduction on
 | --- | --- | --- |
 | `PAIR` | Softmax or Entmax15 | Full signed sum of distances within one group or between two disjoint groups. |
 | `SPARSE_PAIR` | Entmax15 | Same pair observable and derivatives, evaluated over force-active sites. |
-| `CHORD_PAIR` | Softmax or Entmax15 | Grouped smooth periodic chord metric. Requires PBC. The pair sum runs on the CPU with CPU or supported CUDA assignment and derivatives. |
+| `CHORD_PAIR` | Softmax or Entmax15 | Grouped smooth periodic chord metric. Requires PBC. CUDA supports axis-aligned orthorhombic boxes. |
 | `FOURIER` | Softmax or Entmax15 | First axial charge harmonics of a complete neutral periodic pool. Multiple ion pairs can cancel. |
 | `DIPOLE` | Softmax or Entmax15 | Regularized dipole magnitude of a complete neutral pool. With NOPBC use consistent images. The orthorhombic circular-reference form can jump at an image change. |
 
