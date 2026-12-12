@@ -29,5 +29,6 @@ invalid-pair|pair.xyz|7,8,9|zero or near-zero CENTER-ASSIGNED distance step=1 ce
 invalid-pair-nlist|pair.xyz|7,8,9|zero or near-zero CENTER-ASSIGNED distance step=1 center_atom=4 assigned_atom=2|VORONOI_COORDINATION CENTERS=4,1 ASSIGNED=3,2 KAPPA=1 REFERENCE=0 BACKEND=AUTO NLIST NL_CUTOFF=3 NL_STRIDE=1
 nonfinite-distance|far.xyz|7,8,9|non-finite CENTER-ASSIGNED distance step=0 center_atom=1 assigned_atom=2|VORONOI_COORDINATION CENTERS=1 ASSIGNED=2 REFERENCE=0 KAPPA=1 NOPBC BACKEND=CUDA
 overflow-score|two.xyz|7,8,9|non-finite KAPPA times CENTER-ASSIGNED distance step=0 center_atom=1 assigned_atom=2|VORONOI_COORDINATION CENTERS=1 ASSIGNED=2 REFERENCE=0 KAPPA=1e308 NOPBC BACKEND=CUDA
+epoch-overflow|frame.xyz|7,8,9|invalid Entmax epoch separation or score step=0 center_atom=4 assigned_atom=5|VORONOI_COORDINATION CENTERS=1,4 ASSIGNED=5 REFERENCE=0 KSV KAPPA=1e308 CERTIFICATE_SKIN=0.05 CERTIFICATE_RADIUS=1.6 NOPBC BACKEND=CUDA
 EOT
 }
