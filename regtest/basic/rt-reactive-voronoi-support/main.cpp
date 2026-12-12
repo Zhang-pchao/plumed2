@@ -25,7 +25,7 @@ Result evaluate(const std::vector<double>& positions, const std::string& options
   p.cmd("setNatoms",&natoms);
   p.cmd("setTimestep",&dt);
   p.cmd("init");
-  const bool useCuda=std::getenv("PLUMED_TEST_VORONOI_CUDA") && options.find("CHORD_PAIR")==std::string::npos;
+  const bool useCuda=std::getenv("PLUMED_TEST_VORONOI_CUDA")!=nullptr;
   if(useCuda) {
     p.cmd("readInputLine","LOAD MODULE=gpu_voronoi");
   }
@@ -59,7 +59,9 @@ void checkDipoleImages() {
     const double x=15.+offset;
     const std::vector<double> positions{x,7,7, 2.8,7,7, 5,7,7, 7.2,7,7,
                                         x,7.1,7, 2.8,7.1,7, 5,7.1,7, 7.2,7.1,7};
-    for(const bool periodic: {true,false}) {
+    for(const bool periodic: {
+          true,false
+        }) {
       const Result result=evaluate(positions,periodic ? pool : pool+" NOPBC");
       // Only the first center changes image. Its hydrogen remains fully assigned.
       const double moment=5.6+offset-(periodic && offset>0 ? 20. : 0.);
@@ -87,7 +89,9 @@ void checkDipoleImages() {
 
   // The |q|-weighted circular reference of two antipodal defects is undefined.
   const std::string pair="KSV CENTERS=1,2 ASSIGNED=3,4 GROUP1=1,2 REFERENCE=0,2 REDUCTION=DIPOLE";
-  for(const double offset: {-1.e-6,1.e-6}) {
+  for(const double offset: {
+        -1.e-6,1.e-6
+        }) {
     const double x=11.+offset;
     const Result result=evaluate({1,2,2, x,2,2, 1,2.1,2, x,2.1,2},pair);
     near(result.value,std::hypot(10.-std::abs(offset),1.e-6)-1.e-6,1.e-10);
@@ -125,12 +129,61 @@ void checkDipoleRegularizer() {
   }
 }
 
+void checkPeriodicDistances() {
+  const std::string pool="KSV CENTERS=1,2 ASSIGNED=3,4 GROUP1=1,2 REFERENCE=0,2 REDUCTION=";
+  const std::vector<double> pair{1,2,2, 6,2,2, 1,2.1,2, 6,2.1,2};
+  const double pi=std::acos(-1.);
+  for(const std::string mode: {
+        "CHORD_PAIR CHORD_EPS=","FOURIER FOURIER_EPS="
+      }) {
+    // A single opposite pair has the same axial chord in both reductions.
+    for(const std::string eps: {
+          "1e200","1e308"
+        }) {
+      const Result large=evaluate(pair,pool+mode+eps);
+      const double scale=std::stod(eps);
+      near(large.value*scale,100./(pi*pi),1.e-11);
+      near(large.forces[3]*scale,-10./pi,1.e-11);
+      near(large.virial[0]*scale,200./(pi*pi),1.e-11);
+    }
+    // Use exactly representable unit occupancies for the zero Fourier
+    // mode. Two coincident Entmax sites share the hydrogens, exercising
+    // the zero chord with nonzero opposite defects.
+    const Result zero=mode.find("FOURIER")==0 ?
+                      evaluate(pair,"KSV CENTERS=1,2 ASSIGNED=3,4 GROUP1=1,2 REFERENCE=1 REDUCTION="+mode+"1e-200") :
+                      evaluate({1,2,2, 1,2,2, 1,2.1,2, 1,2.2,2},pool+mode+"1e-200");
+    near(zero.value,0.,0.);
+    for(const double force: zero.forces) {
+      near(force,0.,0.);
+    }
+    for(const double component: zero.virial) {
+      near(component,0.,0.);
+    }
+  }
+  // No interactions survive across the groups even though GROUP1 has two defects.
+  for(const std::string mode: {
+        "SPARSE_PAIR","CHORD_PAIR"
+      }) {
+    const Result empty=evaluate({1,2,2, 6,2,2, 9,2,2, 1,2.1,2, 6,2.1,2, 9,2.1,2},
+                                "KSV CENTERS=1-3 ASSIGNED=4-6 GROUP1=1,2 GROUP2=3 REFERENCE=0,2,1 REDUCTION="+mode);
+    near(empty.value,0.,0.);
+    for(const double force: empty.forces) {
+      near(force,0.,0.);
+    }
+  }
+}
+
 int main() {
+  checkPeriodicDistances();
   checkDipoleImages();
   checkDipoleRegularizer();
   const std::string pair=" CENTERS=1-3 ASSIGNED=4,5 REFERENCE=1,0,0 GROUP1=1 GROUP2=3 ";
-  for(const std::string options: {"KSV","ASSIGNMENT=ENTMAX15"}) {
-    for(const double offset: {-1.e-9,1.e-9,1.e-7}) {
+  for(const std::string options: {
+        "KSV","ASSIGNMENT=ENTMAX15"
+      }) {
+    for(const double offset: {
+          -1.e-9,1.e-9,1.e-7
+          }) {
       // On the shared side, the dominant weight can round to one while dq/dx is nonzero.
       std::vector<double> x{1,2,2, 3,2,2, 8,2,2, 2-1./3+offset,2,2, 8.25,2,2};
       const Result full=evaluate(x,options+pair+"REDUCTION=PAIR");
@@ -163,8 +216,12 @@ int main() {
   for(unsigned i=0; i<shifted.size(); ++i) {
     shifted[i]+=(i%3==1 ? -1. : 1.)*std::ldexp(1.,32);
   }
-  for(const std::string assignment: {"ASSIGNMENT=SOFTMAX","KSV"}) {
-    for(const std::string reduction: {"DIPOLE","DIPOLE NOPBC","FOURIER"}) {
+  for(const std::string assignment: {
+        "ASSIGNMENT=SOFTMAX","KSV"
+      }) {
+    for(const std::string reduction: {
+          "DIPOLE","DIPOLE NOPBC","FOURIER","CHORD_PAIR"
+        }) {
       const auto options=assignment+" CENTERS=1-4 ASSIGNED=5-9 GROUP1=1-4 REFERENCE=1,2,1,1 REDUCTION="+reduction;
       const Result base=evaluate(compact,options);
       const Result moved=evaluate(shifted,options);

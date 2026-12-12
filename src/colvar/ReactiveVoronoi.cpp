@@ -2876,9 +2876,10 @@ of PAIR, but replaces each distance by a regularized periodic chord:
 Here s are fractional coordinates and a are cell vectors. CHORD_EPS is positive
 and defaults to 0.01 in the current length units. The reduction is smooth across
 cell images and at coincident center positions. It has analytical atomic and
-cell derivatives, requires PBC and BACKEND=CPU, and supports nonneutral pools
-and disjoint groups. Assignment regularity and its own declared restrictions
-still apply. Entmax excludes sites with both zero defect and zero derivative
+cell derivatives, requires PBC, and supports nonneutral pools and disjoint
+groups. The chord sum runs on the CPU. BACKEND=CUDA or BACKEND=AUTO can
+offload assignment and its derivatives subject to the usual backend and cell
+restrictions. The assignment itself must also be smooth along the sampled path. Entmax excludes sites with both zero defect and zero derivative
 support. The pair loop remains quadratic in participating sites, unlike the full-pool FOURIER
 reduction. For orthogonal cells and separations small relative to the cell,
 the chord approaches Euclidean distance (apart from the regularizer).
@@ -2903,7 +2904,8 @@ class VoronoiDistance : public SoftVoronoiBase {
   double dipoleEpsilon_=1e-6;
   double fourierEpsilon_=1e-2;
   double chordEpsilon_=1e-2;
-  std::vector<bool> activeDefects(const Assignment&,const std::vector<double>&) const;
+  // Keep the original group boundary even when filtering empties GROUP2.
+  unsigned selectPairs(const Assignment&,const std::vector<double>&,std::vector<unsigned>&) const;
   void calculateChordPair(const Assignment&);
   void calculateFourier(const Assignment&);
   void calculateDipole(const Assignment&);
@@ -2955,9 +2957,6 @@ VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
     }
     if(!pbc_) {
       error("REDUCTION=CHORD_PAIR requires PBC");
-    }
-    if(backend_!="CPU") {
-      error("REDUCTION=CHORD_PAIR currently requires BACKEND=CPU");
     }
   }
   if(reduction_=="DIPOLE") {
@@ -3019,42 +3018,55 @@ VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
   }
 }
 
-std::vector<bool> VoronoiDistance::activeDefects(const Assignment& assignment,
-    const std::vector<double>& defect) const {
-  std::vector<bool> activeCenters(centers_.size(),true);
-  if(assignmentMethod_=="ENTMAX15") {
-    for(unsigned i=0; i<activeCenters.size(); ++i) {
-      activeCenters[i]=defect[i]!=0.0;
-    }
-    if(assignment.cuda) {
-      if(auto* entmax=dynamic_cast<ReactiveVoronoiExactSupportBackend*>(assignment.cuda.get())) {
-        std::vector<unsigned> support;
-        entmax->activeCenters(support);
-        for(const unsigned center: support) {
-          activeCenters[center]=true;
-        }
-      } else {
-        // Older extensions identify support by 0 < weight < 1.
-        std::fill(activeCenters.begin(),activeCenters.end(),true);
+unsigned VoronoiDistance::selectPairs(const Assignment& assignment,
+                                      const std::vector<double>& defect,
+                                      std::vector<unsigned>& selected) const {
+  if(reduction_=="PAIR" || assignmentMethod_!="ENTMAX15") {
+    selected=selection_;
+    return firstSize_;
+  }
+  std::vector<bool> activeCenters(centers_.size());
+  for(unsigned i=0; i<activeCenters.size(); ++i) {
+    activeCenters[i]=defect[i]!=0.0;
+  }
+  if(assignment.cuda) {
+    if(auto* entmax=dynamic_cast<ReactiveVoronoiExactSupportBackend*>(assignment.cuda.get())) {
+      std::vector<unsigned> support;
+      entmax->activeCenters(support);
+      for(const unsigned center: support) {
+        activeCenters[center]=true;
       }
-    } else if(!assignment.pairs.empty()) {
-      const unsigned missing=centers_.size();
-      std::vector<unsigned> firstCenter(assigned_.size(),missing);
-      for(const auto& pair: assignment.pairs) {
-        if(pair.weight>0.0) {
-          unsigned& first=firstCenter[pair.assigned];
-          if(first==missing) {
-            first=pair.center;
-          } else {
-            // Both sites have a derivative even if the first weight rounded to one.
-            activeCenters[first]=true;
-            activeCenters[pair.center]=true;
-          }
+    } else {
+      // Older extensions identify support by 0 < weight < 1.
+      std::fill(activeCenters.begin(),activeCenters.end(),true);
+    }
+  } else if(!assignment.pairs.empty()) {
+    const unsigned missing=centers_.size();
+    std::vector<unsigned> firstCenter(assigned_.size(),missing);
+    for(const auto& pair: assignment.pairs) {
+      if(pair.weight>0.0) {
+        unsigned& first=firstCenter[pair.assigned];
+        if(first==missing) {
+          first=pair.center;
+        } else {
+          // Both sites have a derivative even if the first weight rounded to one.
+          activeCenters[first]=true;
+          activeCenters[pair.center]=true;
         }
       }
     }
   }
-  return activeCenters;
+  unsigned first=0;
+  selected.clear();
+  for(unsigned row=0; row<selection_.size(); ++row) {
+    if(activeCenters[selection_[row]]) {
+      selected.push_back(selection_[row]);
+      if(row<firstSize_) {
+        ++first;
+      }
+    }
+  }
+  return first;
 }
 
 void VoronoiDistance::calculate() {
@@ -3077,34 +3089,24 @@ void VoronoiDistance::calculate() {
   Tensor virial;
   double value=0.0;
 
-  const auto activeCenters=reduction_=="SPARSE_PAIR" ? activeDefects(assignment,defect) :
-                           std::vector<bool>(centers_.size(),true);
-  std::vector<unsigned> gpuSelection;
-  unsigned gpuFirst=0;
-  for(unsigned row=0; row<selection_.size(); ++row) {
-    if(activeCenters[selection_[row]]) {
-      gpuSelection.push_back(selection_[row]);
-      if(row<firstSize_) {
-        ++gpuFirst;
-      }
-    }
-  }
-  const bool gpuWithin=firstSize_==selection_.size();
-  const auto gpuPairs=gpuWithin ? static_cast<unsigned long long>(gpuFirst)*(gpuFirst ? gpuFirst-1 : 0)/2 :
-                      static_cast<unsigned long long>(gpuFirst)*(gpuSelection.size()-gpuFirst);
+  std::vector<unsigned> selected;
+  const unsigned first=selectPairs(assignment,defect,selected);
+  const bool within=firstSize_==selection_.size();
+  const auto gpuPairs=within ? static_cast<unsigned long long>(first)*(first ? first-1 : 0)/2 :
+                      static_cast<unsigned long long>(first)*(selected.size()-first);
   auto* reducer=dynamic_cast<ReactiveVoronoiDistanceBackend*>(assignment.cuda.get());
   // Amortize the GPU launch and the partial results returned for each center.
   // A highly asymmetric cross group has little pair work per returned row.
   const auto minGpuPairs=1024ULL+4ULL*selection_.size();
   if(reducer && gpuPairs>=minGpuPairs) {
     try {
-      reducer->distanceRows(gpuSelection,gpuFirst,defect,rows_);
+      reducer->distanceRows(selected,first,defect,rows_);
     } catch(const std::exception& failure) {
       error(std::string(failure.what())+" step="+std::to_string(getStep()));
     }
-    for(unsigned row=0; row<gpuSelection.size(); ++row) {
+    for(unsigned row=0; row<selected.size(); ++row) {
       const auto& partial=rows_[row];
-      const unsigned center=gpuSelection[row];
+      const unsigned center=selected[row];
       value+=partial.value;
       derivativeByDefect[center]=partial.sensitivity;
       for(unsigned i=0; i<3; ++i) {
@@ -3116,22 +3118,10 @@ void VoronoiDistance::calculate() {
     }
   } else {
     const bool directOwner=ownsDirectDerivatives();
-    const bool within=(firstSize_==selection_.size());
-    std::vector<unsigned> activeRows,activeColumns;
-    for(unsigned row=0; row<firstSize_; ++row) {
-      if(activeCenters[selection_[row]]) {
-        activeRows.push_back(selection_[row]);
-      }
-    }
-    for(unsigned col=within ? 0 : firstSize_; col<selection_.size(); ++col) {
-      if(activeCenters[selection_[col]]) {
-        activeColumns.push_back(selection_[col]);
-      }
-    }
-    for(unsigned row=0; row<activeRows.size(); ++row) {
-      const unsigned i=activeRows[row];
-      for(unsigned col=within ? row+1 : 0; col<activeColumns.size(); ++col) {
-        const unsigned k=activeColumns[col];
+    for(unsigned row=0; row<first; ++row) {
+      const unsigned i=selected[row];
+      for(unsigned col=within ? row+1 : first; col<selected.size(); ++col) {
+        const unsigned k=selected[col];
         const Vector distance=pbc_ ?
                               pbcDistance(getPosition(i),getPosition(k)) :
                               delta(getPosition(i),getPosition(k));
@@ -3160,6 +3150,24 @@ void VoronoiDistance::calculate() {
   finalize(value,derivatives,virial);
 }
 
+// Avoid squaring extreme regularizers. The usual range keeps the fast
+// square root in the pair loop, including when the chord vanishes.
+static double periodicNorm(double squared, double epsilon) {
+  if(epsilon<std::sqrt(std::numeric_limits<double>::min()) ||
+      epsilon>std::sqrt(std::numeric_limits<double>::max())) {
+    return std::hypot(std::sqrt(squared),epsilon);
+  }
+  return std::sqrt(squared+epsilon*epsilon);
+}
+
+static double periodicDistance(double squared, double norm, double epsilon) {
+  // Rationalize norm-epsilon without overflowing norm+epsilon.
+  if(norm>0.5*std::numeric_limits<double>::max()) {
+    return (squared/norm)/(1.0+epsilon/norm);
+  }
+  return squared/(norm+epsilon);
+}
+
 void VoronoiDistance::calculateChordPair(const Assignment& assignment) {
   const auto defect=defects(assignment);
   const auto& box=getPbc().getBox();
@@ -3185,17 +3193,9 @@ void VoronoiDistance::calculateChordPair(const Assignment& assignment) {
   double value=0.0;
   const bool within=firstSize_==selection_.size();
   const bool directOwner=ownsDirectDerivatives();
-  const auto participating=activeDefects(assignment,defect);
   std::vector<unsigned> selected;
-  unsigned first=0;
-  for(unsigned row=0; row<selection_.size(); ++row) {
-    if(participating[selection_[row]]) {
-      selected.push_back(selection_[row]);
-      if(row<firstSize_) {
-        ++first;
-      }
-    }
-  }
+  const unsigned first=selectPairs(assignment,defect,selected);
+  Vector cellWeights;
   for(unsigned row=0; row<first; ++row) {
     const unsigned i=selected[row];
     for(unsigned col=within ? row+1 : first; col<selected.size(); ++col) {
@@ -3210,8 +3210,8 @@ void VoronoiDistance::calculateChordPair(const Assignment& assignment) {
         cosine[axis]=std::cos(pi*fractional[axis]);
         squared+=lengthSquared[axis]*sine[axis]*sine[axis]/(pi*pi);
       }
-      const double norm=std::sqrt(squared+chordEpsilon_*chordEpsilon_);
-      const double distance=squared/(norm+chordEpsilon_);
+      const double norm=periodicNorm(squared,chordEpsilon_);
+      const double distance=periodicDistance(squared,norm,chordEpsilon_);
       const double product=defect[i]*defect[k];
       value-=product*distance;
       sensitivity[i]-=defect[k]*distance;
@@ -3219,16 +3219,21 @@ void VoronoiDistance::calculateChordPair(const Assignment& assignment) {
       if(directOwner) {
         Vector gradient;
         for(unsigned axis=0; axis<3; ++axis) {
-          const double phaseDerivative=lengthSquared[axis]*sine[axis]*cosine[axis]/(pi*norm);
+          const double phaseDerivative=lengthSquared[axis]*sine[axis]*cosine[axis]/pi/norm;
           for(unsigned cart=0; cart<3; ++cart) {
             gradient[cart]-=product*phaseDerivative*inverse(cart,axis);
           }
           // Fractional phases are fixed under affine strain; differentiate cell lengths.
-          virial+=(product*sine[axis]*sine[axis]/(pi*pi*norm))*Tensor(cell[axis],cell[axis]);
+          cellWeights[axis]+=product*sine[axis]*sine[axis]/(pi*pi)/norm;
         }
         derivatives[i]-=gradient;
         derivatives[k]+=gradient;
       }
+    }
+  }
+  if(directOwner) {
+    for(unsigned axis=0; axis<3; ++axis) {
+      virial+=cellWeights[axis]*Tensor(cell[axis],cell[axis]);
     }
   }
   addAssignmentDerivatives(assignment,sensitivity,derivatives,virial);
@@ -3272,7 +3277,7 @@ void VoronoiDistance::calculateFourier(const Assignment& assignment) {
   for(unsigned axis=0; axis<3; ++axis) {
     squared+=prefactor[axis]*(cosineSum[axis]*cosineSum[axis]+sineSum[axis]*sineSum[axis]);
   }
-  const double norm=std::sqrt(squared+fourierEpsilon_*fourierEpsilon_);
+  const double norm=periodicNorm(squared,fourierEpsilon_);
   std::vector<double> sensitivity(centers_.size(),0.0);
   std::vector<Vector> derivatives(getNumberOfAtoms());
   Tensor virial;
@@ -3298,12 +3303,12 @@ void VoronoiDistance::calculateFourier(const Assignment& assignment) {
         cellVector[cart]=box(axis,cart);
       }
       const double modeSquared=cosineSum[axis]*cosineSum[axis]+sineSum[axis]*sineSum[axis];
-      virial-=(modeSquared/(4*pi*pi*norm))*Tensor(cellVector,cellVector);
+      virial-=(modeSquared/(4*pi*pi)/norm)*Tensor(cellVector,cellVector);
     }
   }
   addAssignmentDerivatives(assignment,sensitivity,derivatives,virial);
   // Stable near zero, where subtracting epsilon from norm loses precision.
-  finalize(squared/(norm+fourierEpsilon_),derivatives,virial);
+  finalize(periodicDistance(squared,norm,fourierEpsilon_),derivatives,virial);
 }
 
 void VoronoiDistance::calculateDipole(const Assignment& assignment) {
