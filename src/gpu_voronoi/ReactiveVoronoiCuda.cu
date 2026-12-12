@@ -1064,6 +1064,12 @@ struct EntmaxData {
   // trailing element counts packed rows. Allocation order never affects a
   // sum: each atom writes its own gradient and virials keep the dense order.
   unsigned* active;
+  // entmaxOccupancy appends the active centers after the assigned atoms.
+  // Number this suffix backwards to index a compact sensitivity vector.
+  __device__ double sensitivity(int center) const {
+    const unsigned total=active[base.numCenters+base.numAssigned];
+    return base.sensitivity[total-active[center]];
+  }
   __device__ void allocateSlot(int atom) const {
     active[atom]=1+atomicAdd(active+base.numCenters+base.numAssigned,1u);
   }
@@ -1246,13 +1252,21 @@ __global__ void entmaxBackwardAssigned(EntmaxData d) {
     return;
   }
   const Data& data=d.base;
+  // A singleton has no slot or sensitivity. Preserve the dense virial
+  // reduction order even when this atom was active in the preceding frame.
+  if(!d.active[data.numCenters+a]) {
+    for(int i=0; i<9; ++i) {
+      data.virialPartials[i*data.numAssigned+a]=0;
+    }
+    return;
+  }
   const int begin=data.offsets[a], count=d.supportCount[a];
   double rootSum=0, weighted=0;
   for(int q=0; q<count; ++q) {
     const int p=d.support[begin+q];
     const double root=sqrt(d.weights[p]);
     rootSum+=root;
-    weighted+=root*data.sensitivity[data.candidateCenters[p]];
+    weighted+=root*d.sensitivity(data.candidateCenters[p]);
   }
   const double mean=count ? weighted/rootSum : 0;
   double force[3]= {},virial[9]= {};
@@ -1260,7 +1274,7 @@ __global__ void entmaxBackwardAssigned(EntmaxData d) {
     const int p=d.support[begin+q], c=data.candidateCenters[p];
     double dx[3];
     const double length=distance(data,c,a,dx);
-    const double radial=-data.kappa*sqrt(d.weights[p])*(data.sensitivity[c]-mean)/length;
+    const double radial=-data.kappa*sqrt(d.weights[p])*(d.sensitivity(c)-mean)/length;
     for(int i=0; i<3; ++i) {
       const double gradient=radial*dx[i];
       d.pairDerivatives[3*p+i]=gradient;
@@ -1271,10 +1285,8 @@ __global__ void entmaxBackwardAssigned(EntmaxData d) {
     }
   }
   const unsigned slot=d.active[data.numCenters+a];
-  if(slot) {
-    for(int i=0; i<3; ++i) {
-      data.derivatives[3*static_cast<size_t>(slot-1)+i]=force[i];
-    }
+  for(int i=0; i<3; ++i) {
+    data.derivatives[3*static_cast<size_t>(slot-1)+i]=force[i];
   }
   for(int i=0; i<9; ++i) {
     data.virialPartials[i*data.numAssigned+a]=virial[i];
@@ -1331,6 +1343,7 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
   std::array<size_t,12> topologyOffsets_{};
   deviceBuffer<unsigned> active_;
   pinnedBuffer<unsigned> hostActive_;
+  std::vector<unsigned> activeCenters_;
   EntmaxData entmax_{};
   size_t pairs_=0;
   int blocks_=0;
@@ -1670,13 +1683,18 @@ public:
        <<" backward_seconds="<<backwardSeconds_;
     return out.str();
   }
-  void activeCenters(std::vector<unsigned>& active) const override {
-    active.clear();
+  void finishForward(double* occupancy) override {
+    ReactiveVoronoiCuda::finishForward(occupancy);
+    // Preserve center order for every distance reduction sharing this frame.
+    activeCenters_.clear();
     for(int c=0; c<numCenters_; ++c) {
       if(hostActive_[c]) {
-        active.push_back(c);
+        activeCenters_.push_back(c);
       }
     }
+  }
+  void activeCenters(std::vector<unsigned>& active) const override {
+    active=activeCenters_;
   }
   void forwardEntmax(const double* x,const Pbc& box,bool pbc,double kappa,
                      double skin,double radius,double blockLength,bool events,bool deviceMonitor) override {
@@ -1841,17 +1859,20 @@ private:
     // A singleton column has zero Jacobian. If every multi-support site
     // has zero sensitivity, the entire assignment contraction vanishes.
     bool needsBackward=false;
-    for(int c=0; c<numCenters_; ++c) {
-      if(hostActive_[c] && sensitivity[c]!=0.0) {
-        needsBackward=true;
-        break;
-      }
+    const unsigned total=hostActive_[numCenters_+numAssigned_];
+    // The upload precedes any gradient download on this stream. Reuse
+    // its pinned buffer, whose previous result was consumed synchronously.
+    double* packed=hostGradientAndVirial_.data();
+    for(const unsigned c: activeCenters_) {
+      packed[total-hostActive_[c]]=sensitivity[c];
+      needsBackward|=sensitivity[c]!=0.0;
     }
     if(!needsBackward) {
       return false;
     }
     CUDAHELPERS::deviceGuard guard(device_);
-    cudaCheck(cudaMemcpyAsync(sensitivity_.data(),sensitivity,numCenters_*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax sensitivities");
+    cudaCheck(cudaMemcpyAsync(sensitivity_.data(),packed,activeCenters_.size()*sizeof(double),
+                              cudaMemcpyHostToDevice,stream_),"Entmax sensitivities");
     // All consumers of this forward pass use the same support. Each
     // contraction overwrites every supported entry, even for zero sensitivity.
     if(clearPairDerivatives_) {

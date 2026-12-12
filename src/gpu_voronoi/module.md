@@ -58,7 +58,9 @@ This optional workspace is limited to 4 MiB per context. Larger assignments, una
 HIP and NLIST use direct evaluation. This optimization does not change the assignment or the cutoff.
 
 To monitor extra observables, use PRINT with the same assignment settings as the biased actions.
-VORONOI_ROLE and VORONOI_COORDINATION skip the reverse pass when no derivatives are requested.
+All four actions skip assignment backpropagation for values alone.
+For example, a VORONOI_DISTANCE used only by PRINT still evaluates the requested
+distance metric without a separate assignment gradient transfer.
 A bias or a derivative consumer still requests the full derivatives, including through a CUSTOM expression.
 
 With cached dense Softmax on CUDA, VORONOI_ROLE can send up to eight independent sensitivity rows
@@ -108,6 +110,10 @@ coordinate/box derivatives in double precision. Pair reduction receives compact
 active center groups; its existing size threshold decides between CPU and GPU.
 An active center has a nonzero defect **or** a nonzero assignment derivative
 support. Ignoring the second condition is not valid.
+For each derivative request the backend uploads sensitivities only for centers
+sharing at least one assigned atom with another center. The same support map
+is reused across requests until the next assignment. A weight rounded to one
+does not exclude another positive weight.
 
 The host maintains epoch cell lists and monitors displacement each evaluation.
 For an epoch radius R and maximum per-atom displacement s, a local list is used

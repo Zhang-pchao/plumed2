@@ -313,6 +313,16 @@ protected:
                                 std::vector<Vector>&, Tensor&);
   void finishSetup(const std::string&);
   void finalize(double, std::vector<Vector>&, Tensor&);
+  void finishReduction(double value, const Assignment& assignment,
+                       const std::vector<double>& sensitivity,
+                       std::vector<Vector>& derivatives, Tensor& virial) {
+    if(!needsReductionDerivatives()) {
+      setCheckedValue(value);
+      return;
+    }
+    addAssignmentDerivatives(assignment,sensitivity,derivatives,virial);
+    finalize(value,derivatives,virial);
+  }
   bool needsReductionDerivatives() const {
     return !doNotCalculateDerivatives() || isOptionOn("GRADIENTS") || checkNumericalDerivatives();
   }
@@ -2654,6 +2664,9 @@ The occupancies n_i and references nu_i are defined by
 [VORONOI_COORDINATION](VORONOI_COORDINATION.md). POWER=0 counts role membership
 and does not use n_i or REFERENCE in its value. POWER=1 with REFERENCE=0
 counts assigned atoms in a dynamic role. COEFFICIENTS defaults to one.
+Use POWER=2 to measure defect activity regardless of sign. At exactly zero
+defect this term and its slope vanish, so the contact calculation can be
+skipped. POWER=1 retains the response of a neutral site to proton transfer.
 
 ANCHORS are distinct atoms, not necessarily in CENTERS or ASSIGNED. They
 are geometry selectors, not extra assignment centers. SWITCH uses the same
@@ -2945,6 +2958,12 @@ void VoronoiRole::reduce(const Assignment& assignment, bool derive, double* byDe
   }
   for(unsigned s=0; s<selected_.size(); ++s) {
     const unsigned i=selected_[s];
+    const double q=assignment.occupancy[i]-reference_[i];
+    // At exactly zero defect both q^2 and its derivative vanish. A linear
+    // role can still respond to proton transfer and needs its membership.
+    if(power_==2 && q==0.0) {
+      continue;
+    }
     double membership=1.0;
     for(unsigned a=0; a<anchors_.size(); ++a) {
       const unsigned j=anchors_[a];
@@ -2957,7 +2976,6 @@ void VoronoiRole::reduce(const Assignment& assignment, bool derive, double* byDe
       }
       membership*=factors[a];
     }
-    const double q=assignment.occupancy[i]-reference_[i];
     const double reduction=power_==0 ? 1.0 : (power_==1 ? q : q*q);
     const double coefficient=coefficients_[s];
     value+=coefficient*membership*reduction;
@@ -3613,9 +3631,7 @@ void VoronoiDistance::calculate() {
     }
   }
 
-  addAssignmentDerivatives(assignment,derivativeByDefect,
-                           derivatives,virial);
-  finalize(value,derivatives,virial);
+  finishReduction(value,assignment,derivativeByDefect,derivatives,virial);
 }
 
 // Avoid squaring extreme regularizers. The usual range keeps the fast
@@ -3703,8 +3719,7 @@ void VoronoiDistance::calculateChordPair(const Assignment& assignment,
       virial+=cellWeights[axis]*Tensor(cell[axis],cell[axis]);
     }
   }
-  addAssignmentDerivatives(assignment,sensitivity,derivatives,virial);
-  finalize(value,derivatives,virial);
+  finishReduction(value,assignment,sensitivity,derivatives,virial);
 }
 
 void VoronoiDistance::calculateFourier(const Assignment& assignment) {
@@ -3782,9 +3797,9 @@ void VoronoiDistance::calculateFourier(const Assignment& assignment) {
       virial-=(modeSquared/(4*pi*pi)/norm)*Tensor(cellVector,cellVector);
     }
   }
-  addAssignmentDerivatives(assignment,sensitivity,derivatives,virial);
   // Stable near zero, where subtracting epsilon from norm loses precision.
-  finalize(periodicDistance(squared,norm,fourierEpsilon_),derivatives,virial);
+  finishReduction(periodicDistance(squared,norm,fourierEpsilon_),assignment,
+                  sensitivity,derivatives,virial);
 }
 
 void VoronoiDistance::calculateDipole(const Assignment& assignment) {
@@ -3859,8 +3874,7 @@ void VoronoiDistance::calculateDipole(const Assignment& assignment) {
       virial-=Tensor(direct,displacements[i]);
     }
   }
-  addAssignmentDerivatives(assignment,sensitivity,derivatives,virial);
-  finalize(value,derivatives,virial);
+  finishReduction(value,assignment,sensitivity,derivatives,virial);
 }
 
 //+PLUMEDOC COLVAR VORONOI_POSITION
@@ -4206,9 +4220,7 @@ void VoronoiPosition::calculate() {
     }
   }
 
-  addAssignmentDerivatives(assignment,derivativeByDefect,
-                           derivatives,virial);
-  finalize(value,derivatives,virial);
+  finishReduction(value,assignment,derivativeByDefect,derivatives,virial);
 }
 
 }

@@ -164,6 +164,31 @@ struct Contract : System {
   }
 };
 
+// A shared proton gives an exactly neutral site with a nonzero linear slope.
+// Compare the additional bias forces against the same system without the probe.
+void checkNeutralSite(unsigned& id, const std::string& backend) {
+  System base(" KAPPA=2",false,true,id++,false,"13,14",backend);
+  base.x[3]=3;
+  base.x[4]=base.x[5]=1;
+  base.x[12]=2;
+  base.x[13]=base.x[14]=1;
+  base.eval();
+  for(int power=1; power<=2; ++power) {
+    System probe(" KAPPA=2",false,true,id++,false,"13,14",backend);
+    probe.x=base.x;
+    const std::string input="site: VORONOI_ROLE CENTERS=1,2 ASSIGNED=5 SELECT=1 REFERENCE=0.5"
+                            " KAPPA=2 NOPBC ANCHORS=13 SWITCH={RATIONAL R_0=2} BACKEND="+backend+
+                            " POWER="+std::to_string(power);
+    probe.p.cmd("readInputLine",input.c_str());
+    probe.p.cmd("readInputLine","extra: BIASVALUE ARG=site");
+    probe.eval();
+    if(std::abs(probe.energy-base.energy)>1.e-12 ||
+        (power==1 ? std::abs(probe.f[12]-base.f[12])<1.e-4 : difference(base,probe)>1.e-12)) {
+      throw std::runtime_error("incorrect derivative at zero role defect");
+    }
+  }
+}
+
 bool rejects(const std::string& suffix, const std::string& diagnostic, unsigned id) {
   try {
     PLMD::Plumed p;
@@ -186,6 +211,10 @@ int main() {
   double fd=0,vd=0,parity=0,expected=0,anchorResponse=1,partition=0;
   const char* gpuSetting=std::getenv("RV_TEST_CUDA");
   const bool gpu=gpuSetting && *gpuSetting;
+  checkNeutralSite(id,"CPU");
+  if(gpu) {
+    checkNeutralSite(id,"CUDA");
+  }
   double history=neighborHistory(id,"CPU");
   if(gpu) {
     history=std::max(history,neighborHistory(id,"CUDA"));
