@@ -1038,6 +1038,30 @@ void SoftVoronoiBase::packCudaNeighbors(CudaNeighbors& neighbors) {
   }
 }
 
+// Both CPU paths use the same shifted scores and summation order. A term
+// with score <= -2 vanishes throughout the bracket, including its endpoints.
+template<class Column, class Score>
+static double entmaxThreshold(const Column& column, Score score) {
+  if(column.size()==1) {
+    return -2.0;
+  }
+  double lower=-2.0, upper=0.0;
+  for(unsigned iteration=0; iteration<64; ++iteration) {
+    const double threshold=0.5*(lower+upper);
+    double total=0.0;
+    for(const auto& entry: column) {
+      const double root=std::max(0.0,0.5*(score(entry)-threshold));
+      total+=root*root;
+    }
+    if(total>1.0) {
+      lower=threshold;
+    } else {
+      upper=threshold;
+    }
+  }
+  return 0.5*(lower+upper);
+}
+
 // Entmax15 has exactly one nonzero weight if the best score exceeds all
 // others by at least two. Complete-pool nearest/second-nearest distances at
 // an epoch prove this until relative motions can close that score gap.
@@ -1403,21 +1427,9 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeCertifiedAssignment() {
       continue;
     }
     ++certificateNormalizations_;
-    double lower=-2.0, upper=0.0;
-    for(unsigned iteration=0; iteration<64; ++iteration) {
-      const double threshold=0.5*(lower+upper);
-      double total=0.0;
-      for(const auto& pair: column) {
-        const double root=std::max(0.0,0.5*(pair.score-maximum-threshold));
-        total+=root*root;
-      }
-      if(total>1.0) {
-        lower=threshold;
-      } else {
-        upper=threshold;
-      }
-    }
-    const double threshold=0.5*(lower+upper);
+    const double threshold=entmaxThreshold(column,[maximum](const PairData& pair) {
+      return pair.score-maximum;
+    });
     for(auto& pair: column) {
       const double root=std::max(0.0,0.5*(pair.score-maximum-threshold));
       pair.weight=root*root;
@@ -1768,27 +1780,21 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeAssignment(const bool wait) 
   // Full single-rank Entmax reference. Scores are shifted by their maximum.
   // The threshold is in [-2,0]; no numerical support-pruning tolerance is used.
   if(assignmentMethod_=="ENTMAX15") {
+    // Validate all geometries and save any shared geometry before compacting.
+    // Preserve the order of every term that can enter the normalization or its derivatives.
+    result.pairs.erase(std::remove_if(result.pairs.begin(),result.pairs.end(),
+    [&](const PairData& pair) {
+      return pair.score-maximumScore[pair.assigned]<=-2.0;
+    }),result.pairs.end());
     std::vector<std::vector<unsigned>> byAssigned(assigned_.size());
     for(unsigned p=0; p<result.pairs.size(); ++p) {
       byAssigned[result.pairs[p].assigned].push_back(p);
     }
     result.occupancy.assign(centers_.size(),0.0);
     for(unsigned j=0; j<assigned_.size(); ++j) {
-      double lower=-2.0, upper=0.0;
-      for(unsigned iteration=0; iteration<64; ++iteration) {
-        const double threshold=0.5*(lower+upper);
-        double total=0.0;
-        for(const unsigned p: byAssigned[j]) {
-          const double root=std::max(0.0,0.5*(result.pairs[p].score-maximumScore[j]-threshold));
-          total+=root*root;
-        }
-        if(total>1.0) {
-          lower=threshold;
-        } else {
-          upper=threshold;
-        }
-      }
-      const double threshold=0.5*(lower+upper);
+      const double threshold=entmaxThreshold(byAssigned[j],[&](unsigned p) {
+        return result.pairs[p].score-maximumScore[j];
+      });
       for(const unsigned p: byAssigned[j]) {
         auto& pair=result.pairs[p];
         const double root=std::max(0.0,0.5*(pair.score-maximumScore[j]-threshold));
