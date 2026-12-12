@@ -327,7 +327,9 @@ units and checks outside this small table as part of the measurement evidence.
 These absolute limits are engineering gates, not scientific error estimates.
 Only a gain in every pair and at least 5% median improvement changes the
 baseline. This is a conservative finite screen, not a statistical proof of an
-optimum. Single-line KSV actions are required for unambiguous input rewriting.
+optimum. Write each Voronoi action on one line and use KSV on all of them.
+The helper applies the same execution settings to every action, including
+`VORONOI_ROLE`, and leaves the contact switches and anchors unchanged.
 
 To measure overhead, optionally add an `engine_control` object with the same
 `identity` and paired `trials`. Run the MD engine without PLUMED using the

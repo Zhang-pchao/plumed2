@@ -66,6 +66,20 @@ class CalibrationTests(unittest.TestCase):
         source = "a: VORONOI_DISTANCE KSV GROUP1=1 BACKEND=CPU\nPRINT ARG=a\n"
         self.assertEqual(MODULE.render(source, opts), source.replace("CPU", "CUDA"))
 
+    def test_calibrate_all_roles_sharing_an_assignment(self):
+        common = "CENTERS=1-4 ASSIGNED=5-12 KSV REFERENCE=2 POWER=2"
+        activity = "activity: VORONOI_COORDINATION " + common + " BACKEND=CPU\n"
+        outside = ("outside: VORONOI_ROLE " + common + " ANCHORS=13,14 "
+                   "COMPLEMENT=1,1 SWITCH={RATIONAL R_0=2} BACKEND=CPU\n")
+        inside = "inside: CUSTOM ARG=activity,outside FUNC=x-y PERIODIC=NO\n"
+        for source in (outside, activity + outside + inside):
+            with self.subTest(source=source):
+                self.assertEqual(MODULE.render(source, {"BACKEND": "CUDA"}),
+                                 source.replace("BACKEND=CPU", "BACKEND=CUDA"))
+        with self.assertRaises(ValueError):
+            MODULE.render(activity + outside.replace("KSV", "KAPPA=3"),
+                          {"BACKEND": "CUDA"})
+
     def test_consistent_gain(self):
         self.assertEqual(MODULE.choose(self.document)["selected"], "gpu")
 

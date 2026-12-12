@@ -15,7 +15,7 @@ import statistics
 OPTIONS = {"BACKEND", "CERTIFICATE_SKIN", "CERTIFICATE_RADIUS",
            "CERTIFICATE_BLOCK_LENGTH"}
 ENVIRONMENT = {"PLUMED_NUM_THREADS", "OMP_WAIT_POLICY"}
-ACTION = re.compile(r"^\s*(?:[^\s:]+:\s*)?VORONOI_(?:COORDINATION|DISTANCE|POSITION)(?:\s|$)")
+ACTION = re.compile(r"^\s*(?:[^\s:]+:\s*)?VORONOI_(?:COORDINATION|DISTANCE|POSITION|ROLE)(?:\s|$)")
 
 
 def positive(value):
