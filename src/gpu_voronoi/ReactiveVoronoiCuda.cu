@@ -75,12 +75,21 @@ public:
 constexpr int denseThreads=128;
 constexpr int neighborThreads=32;
 
+// Optional scratch for dense Softmax. Each occupancy pass rewrites every
+// entry before any sensitivities are applied on the same stream.
+struct DensePair {
+  double weight;
+  double length;
+  double displacement[3];
+};
+
 /// What the kernels see: the device buffers and the parameters of the last forward pass
 struct Data {
   int numCenters=0;
   int numAssigned=0;
   const double* positions=nullptr;
   double* occupancy=nullptr;
+  DensePair* pairs=nullptr;
   double* maximum=nullptr;
   double* normalization=nullptr;
   const double* sensitivity=nullptr;
@@ -264,7 +273,11 @@ __global__ void occupancyKernel(Data data) {
     const int assigned=useNeighbors ? data.candidateAssigned[entry] : entry;
     double displacement[3];
     double length;
-    occupancy+=weight<useNeighbors>(data,center,assigned,displacement,length);
+    const double w=weight<useNeighbors>(data,center,assigned,displacement,length);
+    occupancy+=w;
+    if(!useNeighbors && data.pairs) {
+      data.pairs[assigned*data.numCenters+center]= {w,length,{displacement[0],displacement[1],displacement[2]}};
+    }
   }
   occupancy=reduce<threads>(occupancy,false,scratch);
   if(threadIdx.x==0) {
@@ -272,12 +285,25 @@ __global__ void occupancyKernel(Data data) {
   }
 }
 
+template<bool useNeighbors>
+__device__ double backwardWeight(const Data& data, int center, int assigned, double* displacement, double& length) {
+  if(!useNeighbors && data.pairs) {
+    const auto& pair=data.pairs[assigned*data.numCenters+center];
+    length=pair.length;
+    for(int axis=0; axis<3; ++axis) {
+      displacement[axis]=pair.displacement[axis];
+    }
+    return pair.weight;
+  }
+  return weight<useNeighbors>(data,center,assigned,displacement,length);
+}
+
 /// The derivative of the assignment with respect to the position of the
 /// assigned atom, for the pair; the center gets the opposite one
 template<bool useNeighbors>
 __device__ void pairGradient(const Data& data, int center, int assigned, double* gradient, double* displacement) {
   double length;
-  const double w=weight<useNeighbors>(data,center,assigned,displacement,length);
+  const double w=backwardWeight<useNeighbors>(data,center,assigned,displacement,length);
   // w is 0 beyond the cutoff, and length is never 0 (checked by assignmentKernel)
   const double radial=-data.kappa*w*(data.sensitivity[center]-data.mean[assigned])/length;
   for(int axis=0; axis<3; ++axis) {
@@ -299,7 +325,7 @@ __global__ void backwardAssignedKernel(Data data) {
     const int center=useNeighbors ? data.candidateCenters[entry] : entry;
     double displacement[3];
     double length;
-    mean+=weight<useNeighbors>(data,center,assigned,displacement,length)*data.sensitivity[center];
+    mean+=backwardWeight<useNeighbors>(data,center,assigned,displacement,length)*data.sensitivity[center];
   }
   mean=reduce<threads>(mean,false,scratch);
   if(thread==0) {
@@ -312,7 +338,7 @@ __global__ void backwardAssignedKernel(Data data) {
     double displacement[3];
     double gradient[3];
     double length;
-    const double w=weight<useNeighbors>(data,center,assigned,displacement,length);
+    const double w=backwardWeight<useNeighbors>(data,center,assigned,displacement,length);
     const double radial=-data.kappa*w*(data.sensitivity[center]-mean)/length;
     for(int axis=0; axis<3; ++axis) {
       gradient[axis]=radial*displacement[axis];
@@ -592,6 +618,10 @@ protected:
   deviceBuffer<unsigned> distanceSelection_;
   deviceBuffer<DistanceRow> distanceRows_;
   RowWorkspace rowWorkspace_;
+#ifndef __HIP__
+  std::unique_ptr<DensePair,decltype(&cudaFree)> densePairs_ {nullptr,cudaFree};
+  bool checkedDensePairs_=false;
+#endif
   deviceBuffer<double> derivatives_;
   pinnedBuffer<double> hostGradientAndVirial_;
   deviceBuffer<double> virialPartials_;
@@ -649,6 +679,26 @@ protected:
 
   // queues the forward pass, finishForward waits for it
   void queueForward(const double* positions, const Pbc& box, bool pbc, double kappa) {
+#ifndef __HIP__
+    if(!useNeighbors_ && !checkedDensePairs_) {
+      // Bound storage per context. Larger systems and low-memory devices
+      // retain the direct evaluation without retrying on each step.
+      constexpr size_t maxBytes=4*1024*1024;
+      const size_t count=static_cast<size_t>(numCenters_)*numAssigned_;
+      if(count<=maxBytes/sizeof(DensePair)) {
+        DensePair* buffer=nullptr;
+        const auto status=cudaMalloc(&buffer,count*sizeof(DensePair));
+        if(status==cudaErrorMemoryAllocation) {
+          cudaGetLastError();
+        } else {
+          cudaCheck(status,"allocate dense assignment scratch");
+          densePairs_.reset(buffer);
+        }
+      }
+      checkedDensePairs_=true;
+    }
+    data_.pairs=useNeighbors_ ? nullptr : densePairs_.get();
+#endif
     data_.numCenters=numCenters_;
     data_.numAssigned=numAssigned_;
     data_.positions=positions_.data();

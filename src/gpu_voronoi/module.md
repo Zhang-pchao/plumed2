@@ -50,7 +50,16 @@ proportional to the number of CENTERS and ASSIGNED atoms; NLIST adds the candida
 on the CPU. The kernels go over the CENTERS for each ASSIGNED atom, with a shifted softmax for the normalization. All the
 sums are done in a fixed order (no atomic additions of floating-point numbers), so the results are the same at every run.
 PLUMED can start the assignment as soon as its dependencies are ready. Set `PLUMED_LAUNCH=no` to start it when the action
-is reached (see [the page on actions](actions.md)). The derivatives are evaluated when the action is reached in either case.
+is reached (see [the page on actions](actions.md)). Both schedules use the same derivative requests.
+
+For dense Softmax, CUDA can reuse the double-precision weight, distance and displacement of each
+pair across derivative evaluations. The occupancy kernel refreshes these data on every forward pass.
+This optional workspace is limited to 4 MiB per context. Larger assignments, unavailable workspace,
+HIP and NLIST use direct evaluation. This optimization does not change the assignment or the cutoff.
+
+To monitor extra observables, use PRINT with the same assignment settings as the biased actions.
+VORONOI_ROLE and VORONOI_COORDINATION skip the reverse pass when no derivatives are requested.
+A bias or a derivative consumer still requests the full derivatives, including through a CUSTOM expression.
 
 For large PAIR, SPARSE_PAIR and CHORD_PAIR groups, one warp per selected center evaluates its pair contributions to the value, defect
 sensitivities, coordinate derivatives and virial. Small groups use the host pair loop.
