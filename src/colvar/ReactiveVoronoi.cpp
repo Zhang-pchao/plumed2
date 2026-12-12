@@ -2852,7 +2852,9 @@ $$
 FOURIER_EPS sets the positive regularizer in length units (default 0.01).
 Unlike a minimum-image dipole, these periodic phases have no image branch jump.
 The reduction is linear in the number of centers; this excludes assignment,
-neighbor construction, and other MD costs. Both coordinate derivatives and all
+neighbor construction, and other MD costs. With Entmax, phase evaluation can
+skip a center only if both its defect and its assignment derivative vanish.
+This does not impose a spatial cutoff. Both coordinate derivatives and all
 nine affine-cell derivatives include the explicit cell dependence of the formula.
 For a triclinic cell this is a basis-dependent charge-mode norm, not a Euclidean
 pair separation. It also depends on finite cell size; multiple defects can cancel.
@@ -2911,6 +2913,7 @@ class VoronoiDistance : public SoftVoronoiBase {
   double dipoleEpsilon_=1e-6;
   double fourierEpsilon_=1e-2;
   double chordEpsilon_=1e-2;
+  std::vector<bool> activeSites(const Assignment&,const std::vector<double>&) const;
   // Keep the original group boundary even when filtering empties GROUP2.
   unsigned selectPairs(const Assignment&,const std::vector<double>&,std::vector<unsigned>&) const;
   void calculateChordPair(const Assignment&, const std::vector<double>&,
@@ -3026,13 +3029,10 @@ VoronoiDistance::VoronoiDistance(const ActionOptions& ao):
   }
 }
 
-unsigned VoronoiDistance::selectPairs(const Assignment& assignment,
-                                      const std::vector<double>& defect,
-                                      std::vector<unsigned>& selected) const {
-  if(reduction_=="PAIR" || assignmentMethod_!="ENTMAX15") {
-    selected=selection_;
-    return firstSize_;
-  }
+// A neutral site can still have a nonzero assignment derivative. Retain
+// the union of value and derivative support, including rounded unit weights.
+std::vector<bool> VoronoiDistance::activeSites(const Assignment& assignment,
+    const std::vector<double>& defect) const {
   std::vector<bool> activeCenters(centers_.size());
   for(unsigned i=0; i<activeCenters.size(); ++i) {
     activeCenters[i]=defect[i]!=0.0;
@@ -3064,6 +3064,17 @@ unsigned VoronoiDistance::selectPairs(const Assignment& assignment,
       }
     }
   }
+  return activeCenters;
+}
+
+unsigned VoronoiDistance::selectPairs(const Assignment& assignment,
+                                      const std::vector<double>& defect,
+                                      std::vector<unsigned>& selected) const {
+  if(reduction_=="PAIR" || assignmentMethod_!="ENTMAX15") {
+    selected=selection_;
+    return firstSize_;
+  }
+  const auto activeCenters=activeSites(assignment,defect);
   unsigned first=0;
   selected.clear();
   for(unsigned row=0; row<selection_.size(); ++row) {
@@ -3264,6 +3275,9 @@ void VoronoiDistance::calculateFourier(const Assignment& assignment) {
   const auto& box=getPbc().getBox();
   const auto& inverse=getPbc().getInvBox();
   const double pi=std::acos(-1.0);
+  // Keep the full pool's origin and accumulation order even if GROUP1
+  // is permuted or the first center has no defect or derivative support.
+  const auto siteMask=assignmentMethod_=="ENTMAX15" ? activeSites(assignment,defect) : std::vector<bool>();
   std::vector<Vector> cosine(centers_.size()), sine(centers_.size());
   Vector cosineSum, sineSum, prefactor;
   for(unsigned axis=0; axis<3; ++axis) {
@@ -3282,6 +3296,9 @@ void VoronoiDistance::calculateFourier(const Assignment& assignment) {
   // The squared mode amplitude is invariant under a common phase rotation.
   const Vector origin=getPosition(0);
   for(unsigned i=0; i<centers_.size(); ++i) {
+    if(!siteMask.empty() && !siteMask[i]) {
+      continue;
+    }
     const Vector fractional=getPbc().realToScaled(getPosition(i)-origin);
     for(unsigned axis=0; axis<3; ++axis) {
       // Reduce phases before trig evaluation; no discontinuous image enters the observable.
@@ -3302,6 +3319,9 @@ void VoronoiDistance::calculateFourier(const Assignment& assignment) {
   Tensor virial;
   const bool directOwner=ownsDirectDerivatives();
   for(unsigned i=0; i<centers_.size(); ++i) {
+    if(!siteMask.empty() && !siteMask[i]) {
+      continue;
+    }
     for(unsigned axis=0; axis<3; ++axis) {
       sensitivity[i]+=prefactor[axis]*(cosineSum[axis]*cosine[i][axis]+sineSum[axis]*sine[i][axis])/norm;
       if(directOwner) {

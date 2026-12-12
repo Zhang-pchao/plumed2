@@ -198,6 +198,19 @@ int main() {
       const double arc=20.0*std::sin(7.0*pi/20.0)/pi;
       const double chordDistance=std::hypot(arc,0.01)-0.01;
       near(chord.forces[9],full.forces[9]*chordDistance/7.0,1.e-13);
+      // With one extra negative defect the pool is neutral. The shared
+      // hydrogen still feels both phase sensitivities when q[0] rounds to zero.
+      // Use the PAIR force as an independent measure of the assignment slope.
+      auto neutral=x;
+      neutral.insert(neutral.begin()+9, {12,2,2});
+      const Result wave=evaluate(neutral,options+" CENTERS=1-4 ASSIGNED=5,6 REFERENCE=1,0,0,1 "
+                                 "GROUP1=4,2,3,1 REDUCTION=FOURIER");
+      const double scale=10./pi;
+      const double angle=pi/10.;
+      const double projection=std::cos(7.*angle)-std::cos(11.*angle)
+                              -std::cos(5.*angle)+std::cos(9.*angle);
+      const double norm=std::hypot(2.*scale*std::sin(2.*angle),0.01);
+      near(wave.forces[12],-full.forces[9]*scale*scale*projection/(7.*norm),1.e-13);
       near(sparse.value,full.value,1.e-13);
       for(unsigned i=0; i<x.size(); ++i) {
         near(sparse.forces[i],full.forces[i],1.e-13);
