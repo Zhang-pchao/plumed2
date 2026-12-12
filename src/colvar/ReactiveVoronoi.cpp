@@ -1022,7 +1022,7 @@ void SoftVoronoiBase::packCudaNeighbors(CudaNeighbors& neighbors) {
   }
   neighbors.offsets.assign(assigned_.size()+1,0);
   for(unsigned p=0; p<count; ++p) {
-    const auto pair=candidatePair(p);
+    const auto pair=neighborList_->getClosePair(p);
     if(pair.first>=centers_.size() || pair.second<centers_.size() ||
         pair.second-centers_.size()>=assigned_.size()) {
       error("internal CUDA NLIST pair mapping is invalid");
@@ -1033,8 +1033,16 @@ void SoftVoronoiBase::packCudaNeighbors(CudaNeighbors& neighbors) {
   auto cursor=neighbors.offsets;
   neighbors.centers.resize(count);
   for(unsigned p=0; p<count; ++p) {
-    const auto pair=candidatePair(p);
+    const auto pair=neighborList_->getClosePair(p);
     neighbors.centers[cursor[pair.second-centers_.size()]++]=pair.first;
+  }
+  if(!pbc_ && useCellList_) {
+    // Match the center-first pair scan within each assigned atom's row.
+    // No other ordering survives the transpose to GPU adjacency lists.
+    for(unsigned j=0; j<assigned_.size(); ++j) {
+      std::sort(neighbors.centers.begin()+neighbors.offsets[j],
+                neighbors.centers.begin()+neighbors.offsets[j+1]);
+    }
   }
 }
 
@@ -1456,15 +1464,7 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeAssignment(const bool wait) 
       (invalidateList_ || isGeometryTrial() || neighborListNeedsUpdate())) {
     // The action that first created the list may be inactive on this step.
     neighborList_->update(getPositions(),getPbc());
-    if(!pbc_ && useCellList_) {
-      auto& pairs=neighbors.orderedPairs;
-      pairs.resize(neighborList_->size());
-      for(unsigned i=0; i<pairs.size(); ++i) {
-        pairs[i]=neighborList_->getClosePair(i);
-      }
-      // TwoList enumerates centers first, then assigned atoms within each center.
-      std::sort(pairs.begin(),pairs.end());
-    }
+    neighbors.orderedPairs.clear();
     ++neighbors.version;
     neighbors.offsets.clear();
   }
@@ -1504,6 +1504,16 @@ SoftVoronoiBase::Assignment SoftVoronoiBase::computeAssignment(const bool wait) 
       finishAssignment(result);
     }
     return result;
+  }
+  // Only the host scan needs the global pair order. Build it lazily so
+  // AUTO can fall back to the CPU even after another consumer used CUDA.
+  if(!pbc_ && useCellList_ && neighbors.orderedPairs.empty()) {
+    auto& pairs=neighbors.orderedPairs;
+    pairs.resize(neighborList_->size());
+    for(unsigned i=0; i<pairs.size(); ++i) {
+      pairs[i]=neighborList_->getClosePair(i);
+    }
+    std::sort(pairs.begin(),pairs.end());
   }
   // Split candidate pairs into contiguous MPI-owned ranges.
   const unsigned numberOfPairs=neighborList_->size();

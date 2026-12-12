@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -9,15 +10,18 @@
 namespace {
 // Spectator center/assigned pairs form a second, disconnected droplet.
 // They change the search strategy without changing the first four centers.
-std::vector<double> evaluate(int n) {
+std::vector<double> evaluate(int n, bool gpu) {
   PLMD::Plumed p;
   p.cmd("setRealPrecision",int(sizeof(double)));
   p.cmd("setNatoms",3*n);
   p.cmd("setTimestep",0.001);
   p.cmd("setLogFile","/dev/null");
   p.cmd("init");
+  if(gpu) {
+    p.cmd("readInputLine","LOAD MODULE=gpu_voronoi");
+  }
   const std::string atoms=" CENTERS=1-"+std::to_string(n)+" ASSIGNED="+std::to_string(n+1)+"-"+std::to_string(3*n);
-  const std::string args=atoms+" NOPBC NLIST NL_CUTOFF=2 NL_SKIN=0.3 NL_STRIDE=4 REFERENCE=1.5 BACKEND=CPU";
+  const std::string args=atoms+" NOPBC NLIST NL_CUTOFF=2 NL_SKIN=0.3 NL_STRIDE=4 REFERENCE=1.5 BACKEND="+(gpu ? "CUDA" : "CPU");
   p.cmd("readInputLine",("a: VORONOI_COORDINATION SELECT=1-4 POWER=2 KAPPA=5"+args).c_str());
   p.cmd("readInputLine",("b: VORONOI_DISTANCE GROUP1=1,2 GROUP2=3,4 KAPPA=7"+args).c_str());
   p.cmd("readInputLine",("c: VORONOI_POSITION SELECT=1-4 AXIS=Y ORIGIN=0.1 NORMALIZE KAPPA=5"+args).c_str());
@@ -58,8 +62,9 @@ std::vector<double> evaluate(int n) {
 }
 }
 int main() {
-  const auto compact=evaluate(4);
-  const auto extended=evaluate(150);
+  const bool gpu=std::getenv("PLUMED_TEST_VORONOI_CUDA")!=nullptr;
+  const auto compact=evaluate(4,false);
+  const auto extended=evaluate(150,gpu);
   bool ok=true;
   for(unsigned i=0; i<compact.size(); ++i) {
     ok=ok && std::abs(compact[i]-extended[i])<1e-11;
