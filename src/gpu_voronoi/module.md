@@ -61,6 +61,12 @@ To monitor extra observables, use PRINT with the same assignment settings as the
 VORONOI_ROLE and VORONOI_COORDINATION skip the reverse pass when no derivatives are requested.
 A bias or a derivative consumer still requests the full derivatives, including through a CUSTOM expression.
 
+With cached dense Softmax on CUDA, VORONOI_ROLE can send up to eight independent sensitivity rows
+together, using at most 4 MiB of additional device memory per context. Only roles launched on the
+same assignment and atom snapshot participate. Each row retains its own atom and box derivatives.
+No keyword is required. Disabling launch or sharing, using an older plugin or running out of
+workspace leaves the single-row calculation available.
+
 For large PAIR, SPARSE_PAIR and CHORD_PAIR groups, one warp per selected center evaluates its pair contributions to the value, defect
 sensitivities, coordinate derivatives and virial. Small groups use the host pair loop.
 

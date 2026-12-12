@@ -288,6 +288,31 @@ int main() {
       }
     }
   }
+  if(gpu) {
+    // More rows than a single batch, with different sensitivities. Compare
+    // the combined force and virial with independent single-row actions.
+    System shared(" KAPPA=2",false,false,id++,false,"13,14","CUDA");
+    System separate(" KAPPA=2",true,false,id++,false,"13,14","CUDA");
+    System* systems[]= {&shared,&separate};
+    for(auto* sys: systems) {
+      const std::string options=sys==&shared ? "" : " NO_SHARE";
+      for(int i=0; i<7; ++i) {
+        const auto label="extra"+std::to_string(i);
+        const auto line=label+": VORONOI_ROLE CENTERS=1-4 ASSIGNED=5-12 REFERENCE=0 KAPPA=2 "
+                        "BACKEND=CUDA ANCHORS=13 SWITCH={RATIONAL R_0="+std::to_string(1.1+0.1*i)+"}"+options;
+        sys->p.cmd("readInputLine",line.c_str());
+        sys->p.cmd("readInputLine",("RESTRAINT ARG="+label+" AT=0 KAPPA=0.1").c_str());
+      }
+      sys->eval();
+    }
+    parity=std::max(parity,difference(shared,separate));
+    for(auto* sys: systems) {
+      sys->x[36]+=.25;
+      sys->box[0]+=.5;
+      sys->eval();
+    }
+    parity=std::max(parity,difference(shared,separate));
+  }
   const std::array<std::string,2> partitions{{"",certified}};
   for(const auto& cfg: partitions) {
     for(int power=0; power<=2; ++power) {

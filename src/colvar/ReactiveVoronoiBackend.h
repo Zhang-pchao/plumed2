@@ -68,6 +68,17 @@ public:
                                 double* virial) = 0;
 };
 
+/// Optional independent rows of the same assignment Jacobian. Each input row
+/// contains numCenters sensitivities. The output holds all Cartesian rows
+/// (centers then assigned atoms), followed by nine virial entries per row.
+/// A separate capability preserves the ABI of single-row plugins.
+class ReactiveVoronoiBatchBackend {
+public:
+  virtual ~ReactiveVoronoiBatchBackend() = default;
+  virtual unsigned batchCapacity() = 0;
+  virtual void backwardBatch(unsigned rows, const double* sensitivities, double* output) = 0;
+};
+
 /// Optional exact Entmax15 capability. Epoch topology is host-built; assignment,
 /// support and contracted derivatives run on the device.
 class ReactiveVoronoiEntmaxBackend {

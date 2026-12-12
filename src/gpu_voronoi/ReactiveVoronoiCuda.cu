@@ -311,10 +311,22 @@ __device__ void pairGradient(const Data& data, int center, int assigned, double*
   }
 }
 
+// Grid y indexes independent sensitivity rows. Only the immutable
+// assignment is shared. The lane order of each reduction is unchanged.
+__device__ void selectBackwardRow(Data& data) {
+  data.sensitivity+=blockIdx.y*data.numCenters;
+  data.mean+=blockIdx.y*data.numAssigned;
+  data.derivatives+=blockIdx.y*3*(data.numCenters+data.numAssigned);
+  data.virialPartials+=blockIdx.y*9*data.numAssigned;
+}
+
 /// One block for each assigned atom: the mean sensitivity, the derivatives of
 /// the assigned atom and its contribution to the virial
-template<int threads, bool useNeighbors>
+template<int threads, bool useNeighbors, bool batch=false>
 __global__ void backwardAssignedKernel(Data data) {
+  if(batch) {
+    selectBackwardRow(data);
+  }
   __shared__ double scratch[threads];
   const int assigned=blockIdx.x;
   const int thread=threadIdx.x;
@@ -365,8 +377,11 @@ __global__ void backwardAssignedKernel(Data data) {
 }
 
 /// One block for each center: its derivatives (after backwardAssignedKernel, for the means)
-template<int threads, bool useNeighbors>
+template<int threads, bool useNeighbors, bool batch=false>
 __global__ void backwardCenterKernel(Data data) {
+  if(batch) {
+    selectBackwardRow(data);
+  }
   __shared__ double scratch[threads];
   const int center=blockIdx.x;
   int begin, end;
@@ -597,7 +612,7 @@ __global__ void distanceRowsKernel(Data data, const unsigned* selection, int fir
 }
 
 class ReactiveVoronoiCuda : public colvar::ReactiveVoronoiAccumulatingBackend,
-  public colvar::ReactiveVoronoiChordBackend {
+  public colvar::ReactiveVoronoiChordBackend, public colvar::ReactiveVoronoiBatchBackend {
 protected:
   /// Declared first, so that it is destroyed last: the destructor enters it, so
   /// that the buffers are freed on their GPU, and the GPU of the caller is given
@@ -618,7 +633,9 @@ protected:
   deviceBuffer<unsigned> distanceSelection_;
   deviceBuffer<DistanceRow> distanceRows_;
   RowWorkspace rowWorkspace_;
+  std::unique_ptr<double,decltype(&cudaFree)> batch_ {nullptr,cudaFree};
 #ifndef __HIP__
+  int batchCapacity_=-1;
   std::unique_ptr<DensePair,decltype(&cudaFree)> densePairs_ {nullptr,cudaFree};
   bool checkedDensePairs_=false;
 #endif
@@ -907,6 +924,59 @@ public:
     if(hostInvalid_[0]!=noFailure) {
       throw std::runtime_error("a GROUP1-GROUP2 center distance is zero or non-finite");
     }
+  }
+
+  unsigned batchCapacity() override {
+#ifdef __HIP__
+    return 0;
+#else
+    if(!data_.pairs) {
+      return 0;
+    }
+    if(batchCapacity_<0) {
+      // Restrict batching to cached dense assignments. Bound the extra
+      // workspace even if the input requests many derivatives.
+      constexpr size_t maxBytes=4*1024*1024;
+      const size_t row=4*static_cast<size_t>(numCenters_)+13*static_cast<size_t>(numAssigned_)+9;
+      batchCapacity_=std::min<size_t>(8,maxBytes/(row*sizeof(double)));
+      if(batchCapacity_>1) {
+        CUDAHELPERS::deviceGuard guard(device_);
+        double* buffer=nullptr;
+        const auto status=cudaMalloc(&buffer,batchCapacity_*row*sizeof(double));
+        if(status==cudaErrorMemoryAllocation) {
+          cudaGetLastError();
+          batchCapacity_=0;
+        } else {
+          cudaCheck(status,"allocate assignment derivative rows");
+          batch_.reset(buffer);
+        }
+      }
+    }
+    return batchCapacity_;
+#endif
+  }
+
+  void backwardBatch(unsigned rows, const double* sensitivities, double* output) override {
+    plumed_assert(rows>=2 && rows<=batchCapacity());
+    CUDAHELPERS::deviceGuard guard(device_);
+    Data d=data_;
+    const size_t centers=rows*numCenters_;
+    const size_t assigned=rows*numAssigned_;
+    const size_t nderiv=3*(centers+assigned);
+    d.sensitivity=batch_.get();
+    d.mean=batch_.get()+centers;
+    d.virialPartials=d.mean+assigned;
+    d.derivatives=d.virialPartials+9*assigned;
+    cudaCheck(cudaMemcpyAsync(batch_.get(),sensitivities,centers*sizeof(double),
+                              cudaMemcpyHostToDevice,stream_),"copy sensitivity rows");
+    backwardAssignedKernel<denseThreads,false,true><<<dim3(numAssigned_,rows),denseThreads,0,stream_>>>(d);
+    backwardCenterKernel<denseThreads,false,true><<<dim3(numCenters_,rows),denseThreads,0,stream_>>>(d);
+    CUDAHELPERS::reducePartials<double><<<9*rows,CUDAHELPERS::reducePartialsThreads,0,stream_>>>(
+      d.virialPartials,numAssigned_,d.derivatives+nderiv);
+    cudaCheck(cudaGetLastError(),"batched backward kernels");
+    cudaCheck(cudaMemcpyAsync(output,d.derivatives,(nderiv+9*rows)*sizeof(double),
+                              cudaMemcpyDeviceToHost,stream_),"copy derivative rows");
+    cudaCheck(cudaStreamSynchronize(stream_),"cudaStreamSynchronize");
   }
 
   void backward(const double* sensitivity, double* derivatives, double* virial) final {

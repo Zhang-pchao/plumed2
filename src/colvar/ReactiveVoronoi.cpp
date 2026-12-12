@@ -120,6 +120,8 @@ std::unique_ptr<NeighborListType> makeCandidateNeighborList(
 
 }
 
+class VoronoiRole;
+
 class SoftVoronoiBase : public Colvar {
 protected:
   enum InvalidPairKind {
@@ -188,6 +190,8 @@ protected:
     std::shared_ptr<ReactiveVoronoiBackend> cuda;
     // the backend was asked for the occupancy, and finishAssignment() has not waited for it yet
     bool pending=false;
+    // Non-owning, only for actions launched on this exact snapshot and KAPPA.
+    mutable std::vector<VoronoiRole*> roles;
   };
 
   struct CudaNeighbors {
@@ -2697,7 +2701,11 @@ An anchor outside both atom lists contributes a direct contact force and a
 box derivative. It is never added to the assignment pool. Changing just the
 anchors, SWITCH or POWER allows reuse of the same assignment in the same
 frame. Match the atom order, score, assignment, backend and search options
-across actions. For example, monitor the defect on sites in contact with
+across actions. With dense Softmax on CUDA, compatible roles can also
+evaluate their derivatives in batches. Each role keeps its own derivatives,
+including the forces on its anchors. See [the GPU module](module_gpu_voronoi.md).
+
+For example, monitor the defect on sites in contact with
 either anchor alongside the total defect activity:
 
 ```plumed
@@ -2773,7 +2781,16 @@ class VoronoiRole : public SoftVoronoiBase {
   std::vector<int> complement_;
   SwitchingFunction switching_;
   int power_=1;
+  struct Reduction {
+    double value=0.0;
+    std::vector<Vector> derivatives;
+    Tensor virial;
+  };
+  std::unique_ptr<Reduction> staged_;
+  void reduce(const Assignment&, bool, double*, Reduction&);
+  void prepareBatch(const Assignment&);
 public:
+  void launch() override;
   explicit VoronoiRole(const ActionOptions&);
   static void registerKeywords(Keywords&);
   void calculate() override;
@@ -2856,14 +2873,69 @@ VoronoiRole::VoronoiRole(const ActionOptions& ao):
              unsigned(anchors_.size()),unsigned(selected_.size()),power_);
 }
 
-void VoronoiRole::calculate() {
-  const Assignment& assignment=calculateAssignment();
-  const bool derive=needsReductionDerivatives();
+void VoronoiRole::launch() {
+  staged_.reset();
+  SoftVoronoiBase::launch();
+  if(shared_ && shared_->consumers>1 && assignmentMethod_=="SOFTMAX" &&
+      neighborCutoff_==0 && power_!=0 && needsReductionDerivatives() && !isGeometryTrial()) {
+    const auto it=shared_->assignments.find(kappa_);
+    if(it!=shared_->assignments.end() && it->second.cuda) {
+      it->second.roles.push_back(this);
+    }
+  }
+}
+
+// Compute only private intermediates of actions whose atoms are already
+// available. Each action publishes its own derivatives in calculate(), and
+// only if PLUMED confirms its launch was not cancelled by an atom change.
+void VoronoiRole::prepareBatch(const Assignment& assignment) {
+  auto& queue=assignment.roles;
+  if(queue.size()<2) {
+    return;
+  }
+  auto* backend=dynamic_cast<ReactiveVoronoiBatchBackend*>(assignment.cuda.get());
+  if(!backend) {
+    return;
+  }
+  const auto first=std::find(queue.begin(),queue.end(),this);
+  if(first==queue.end()) {
+    return;
+  }
+  const size_t rows=std::min<size_t>(queue.end()-first,backend->batchCapacity());
+  if(rows<2) {
+    return;
+  }
+  const size_t atoms=assignmentAtomCount();
+  std::vector<double> sensitivities(rows*centers_.size(),0.0);
+  std::vector<double> gradients(rows*(3*atoms+9));
+  for(size_t row=0; row<rows; ++row) {
+    auto* role=first[row];
+    role->staged_=std::make_unique<Reduction>();
+    role->reduce(assignment,true,sensitivities.data()+row*centers_.size(),*role->staged_);
+  }
+  backend->backwardBatch(rows,sensitivities.data(),gradients.data());
+  for(size_t row=0; row<rows; ++row) {
+    auto& result=*first[row]->staged_;
+    for(size_t i=0; i<atoms; ++i) {
+      for(unsigned k=0; k<3; ++k) {
+        result.derivatives[i][k]+=gradients[3*(row*atoms+i)+k];
+      }
+    }
+    for(unsigned i=0; i<3; ++i) {
+      for(unsigned k=0; k<3; ++k) {
+        result.virial(i,k)+=gradients[3*rows*atoms+9*row+3*i+k];
+      }
+    }
+  }
+  queue.erase(first,first+rows);
+}
+
+void VoronoiRole::reduce(const Assignment& assignment, bool derive, double* byDefect, Reduction& result) {
   const bool direct=derive && ownsDirectDerivatives();
-  std::vector<double> byDefect(derive && power_!=0 ? centers_.size() : 0,0.0);
-  std::vector<Vector> derivatives(derive ? getNumberOfAtoms() : 0);
-  Tensor virial;
-  double value=0.0;
+  auto& derivatives=result.derivatives;
+  derivatives.resize(derive ? getNumberOfAtoms() : 0);
+  auto& virial=result.virial;
+  auto& value=result.value;
   std::vector<double> factors(anchors_.size()), slopes(anchors_.size());
   std::vector<Vector> displacements(anchors_.size());
   for(const unsigned j: anchors_) {
@@ -2907,10 +2979,30 @@ void VoronoiRole::calculate() {
       }
     }
   }
+}
+
+void VoronoiRole::calculate() {
+  const Assignment& assignment=calculateAssignment();
+  if(takeLaunch()) {
+    if(!staged_) {
+      prepareBatch(assignment);
+    }
+    if(staged_) {
+      auto result=std::move(staged_);
+      finalize(result->value,result->derivatives,result->virial);
+      return;
+    }
+  }
+  const bool derive=needsReductionDerivatives();
+  std::vector<double> byDefect(derive && power_!=0 ? centers_.size() : 0,0.0);
+  Reduction result;
+  reduce(assignment,derive,byDefect.data(),result);
   if(!derive) {
-    setCheckedValue(value);
+    setCheckedValue(result.value);
     return;
   }
+  auto& derivatives=result.derivatives;
+  auto& virial=result.virial;
   if(power_!=0) {
     // Contract in place on the assignment pool, including any anchors in
     // that pool. Only the appended geometry-only gradients need saving.
@@ -2920,7 +3012,7 @@ void VoronoiRole::calculate() {
     addAssignmentDerivatives(assignment,byDefect,derivatives,virial);
     derivatives.insert(derivatives.end(),extra.begin(),extra.end());
   }
-  finalize(value,derivatives,virial);
+  finalize(result.value,derivatives,virial);
 }
 
 //+PLUMEDOC COLVAR VORONOI_DISTANCE
