@@ -210,6 +210,7 @@ protected:
     bool valid=false;
     long long step=0;
     std::uint64_t evaluation=0;
+    std::uint64_t generation=0;
     std::vector<Vector> positions;
     Tensor box;
     std::vector<PairData> geometry;
@@ -218,6 +219,7 @@ protected:
     CudaNeighbors cudaNeighbors;
   };
   std::shared_ptr<SharedEvaluation> shared_;
+  std::uint64_t launchGeneration_=0;
   bool noShare_=false;
   unsigned long evaluations_=0, hits_=0, geometryHits_=0;
   Assignment independent_;
@@ -228,7 +230,7 @@ protected:
   std::string lastBackendMessage_;
   void logBackend(const std::string&, const std::string&);
   std::shared_ptr<ReactiveVoronoiBackend> cudaContext();
-  bool sharedCoordinatesMatch() const;
+  bool sharedCoordinatesMatch(bool fromLaunch=false) const;
   void resetSharedEvaluation();
   // with wait false only the work of the backend is started (nothing on the CPU)
   Assignment computeAssignment(bool wait=true);
@@ -307,7 +309,7 @@ protected:
     return centers_.size()+assigned_.size();
   }
   const std::vector<Vector>& assignmentPositions(std::vector<Vector>&) const;
-  const Assignment& calculateAssignment();
+  const Assignment& calculateAssignment(bool fromLaunch);
   std::vector<double> defects(const Assignment&) const;
   void addAssignmentDerivatives(const Assignment&, const std::vector<double>&,
                                 std::vector<Vector>&, Tensor&);
@@ -860,11 +862,17 @@ SoftVoronoiBase::~SoftVoronoiBase() {
              getLabel().c_str(),evaluations_,hits_,geometryHits_);
 }
 
-bool SoftVoronoiBase::sharedCoordinatesMatch() const {
+bool SoftVoronoiBase::sharedCoordinatesMatch(bool fromLaunch) const {
   if(!shared_->valid || shared_->step!=getStep() ||
       shared_->evaluation!=getEvaluationId() ||
       shared_->positions.size()!=assignmentAtomCount()) {
     return false;
+  }
+  // launch() checked this snapshot. PLUMED cancels the launch if atoms
+  // change, and the generation guards against a cache replacement by
+  // another consumer before calculate() (e.g. numerical derivatives).
+  if(fromLaunch && launchGeneration_==shared_->generation) {
+    return true;
   }
   const auto& positions=getPositions();
   for(unsigned i=0; i<shared_->positions.size(); ++i) {
@@ -896,6 +904,7 @@ void SoftVoronoiBase::finishAssignment(Assignment& assignment) {
 
 // The cache of the shared evaluation is emptied when the positions or the box change
 void SoftVoronoiBase::resetSharedEvaluation() {
+  ++shared_->generation;
   shared_->valid=false;
   shared_->geometry.clear();
   shared_->assignments.clear();
@@ -917,7 +926,9 @@ void SoftVoronoiBase::launch() {
   }
   if(!sharedCoordinatesMatch()) {
     resetSharedEvaluation();
-  } else if(shared_->assignments.count(kappa_)) {
+  }
+  launchGeneration_=shared_->generation;
+  if(shared_->assignments.count(kappa_)) {
     // started (or computed) by another action
     return;
   }
@@ -937,7 +948,7 @@ void SoftVoronoiBase::cancelLaunch() {
   }
 }
 
-const SoftVoronoiBase::Assignment& SoftVoronoiBase::calculateAssignment() {
+const SoftVoronoiBase::Assignment& SoftVoronoiBase::calculateAssignment(bool fromLaunch) {
   if(!shared_ || shared_->consumers==1) {
     // launch() started it, if it is pending
     if(!independent_.pending) {
@@ -948,7 +959,7 @@ const SoftVoronoiBase::Assignment& SoftVoronoiBase::calculateAssignment() {
     firstTime_=isGeometryTrial();
     return independent_;
   }
-  if(!sharedCoordinatesMatch()) {
+  if(!sharedCoordinatesMatch(fromLaunch)) {
     resetSharedEvaluation();
   } else {
     const auto found=shared_->assignments.find(kappa_);
@@ -2611,7 +2622,7 @@ VoronoiCoordination::VoronoiCoordination(const ActionOptions& ao):
 }
 
 void VoronoiCoordination::calculate() {
-  const Assignment& assignment=calculateAssignment();
+  const Assignment& assignment=calculateAssignment(takeLaunch());
   const bool derive=needsReductionDerivatives();
   std::vector<double> derivativeByDefect(derive ? centers_.size() : 0,0.0);
   double value=0.0;
@@ -3000,8 +3011,9 @@ void VoronoiRole::reduce(const Assignment& assignment, bool derive, double* byDe
 }
 
 void VoronoiRole::calculate() {
-  const Assignment& assignment=calculateAssignment();
-  if(takeLaunch()) {
+  const bool fromLaunch=takeLaunch();
+  const Assignment& assignment=calculateAssignment(fromLaunch);
+  if(fromLaunch) {
     if(!staged_) {
       prepareBatch(assignment);
     }
@@ -3544,7 +3556,7 @@ unsigned VoronoiDistance::selectPairs(const Assignment& assignment,
 }
 
 void VoronoiDistance::calculate() {
-  const Assignment& assignment=calculateAssignment();
+  const Assignment& assignment=calculateAssignment(takeLaunch());
   if(reduction_=="FOURIER") {
     calculateFourier(assignment);
     return;
@@ -4149,7 +4161,7 @@ VoronoiPosition::VoronoiPosition(const ActionOptions& ao):
 }
 
 void VoronoiPosition::calculate() {
-  const Assignment& assignment=calculateAssignment();
+  const Assignment& assignment=calculateAssignment(takeLaunch());
   const std::vector<double> defect=defects(assignment);
   std::vector<Vector> imagePositions(selected_.size());
   std::vector<double> function(selected_.size(),0.0);
