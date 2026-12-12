@@ -35,6 +35,37 @@ class CalibrationTests(unittest.TestCase):
                              candidates=[candidate("base", [2, 2.1, 1.9]),
                                          candidate("gpu", [1, 1.1, 0.9])])
 
+    def test_control_is_paired_and_cannot_win(self):
+        doc = self.document
+        original = MODULE.choose(doc)
+        self.assertNotIn("engine_control", original)
+        control = dict(identity=doc["identity"].copy(),
+                       trials=[dict(pair=i, ms_per_step=t)
+                               for i, t in [(1, 1), (2, 0.3), (0, 0.25)]])
+        doc["engine_control"] = control
+        result = MODULE.choose(doc)
+        ratios = result.pop("engine_control")
+        self.assertEqual(result, original)
+        self.assertAlmostEqual(ratios["gpu"]["median_time_ratio"], 3.0)
+        self.assertAlmostEqual(ratios["gpu"]["median_extra_ms_per_step"], 0.6)
+        for field, value in (("pair", 10), ("ms_per_step", 0)):
+            bad = copy.deepcopy(doc)
+            bad["engine_control"]["trials"][0][field] = value
+            with self.assertRaises(ValueError):
+                MODULE.choose(bad)
+        control["identity"]["hardware_signature"] = "other"
+        with self.assertRaises(ValueError):
+            MODULE.choose(doc)
+
+    def test_render_requires_an_action_and_a_standalone_preset(self):
+        opts = {"BACKEND": "CUDA"}
+        for source in ("KSV: VORONOI_DISTANCE GROUP1=1",
+                       "VORONOI_POSITION LABEL=KSV", "PRINT ARG=VORONOI_DISTANCE,KSV"):
+            with self.assertRaises(ValueError):
+                MODULE.render(source, opts)
+        source = "a: VORONOI_DISTANCE KSV GROUP1=1 BACKEND=CPU\nPRINT ARG=a\n"
+        self.assertEqual(MODULE.render(source, opts), source.replace("CPU", "CUDA"))
+
     def test_consistent_gain(self):
         self.assertEqual(MODULE.choose(self.document)["selected"], "gpu")
 

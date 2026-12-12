@@ -72,27 +72,46 @@ int main() {
   double fd=0,vd=0,sharing=0;
   // Physical defaults are invariant under input length units. Compare each
   // preset against its fully explicit expansion, including sparse reduction.
-  for(const bool gpu: {false,true}) {
-    for(const std::string unit: {"nm","A"}) {
+  for(const bool gpu: {
+        false,true
+      }) {
+    for(const std::string unit: {
+          "nm","A"
+        }) {
       const std::string expansion=unit=="A" ?
-        " KAPPA=3 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_SKIN="+std::string(gpu ? "0.35" : "0.2")+" CERTIFICATE_RADIUS="+(gpu ? "3.5" : "2.5")+" CERTIFICATE_BLOCK_LENGTH=3" :
-        " KAPPA=30 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_SKIN="+std::string(gpu ? "0.035" : "0.02")+" CERTIFICATE_RADIUS="+(gpu ? "0.35" : "0.25")+" CERTIFICATE_BLOCK_LENGTH=0.3";
+                                  " KAPPA=3 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_SKIN="+std::string(gpu ? "0.35" : "0.2")+" CERTIFICATE_RADIUS="+(gpu ? "3.5" : "2.5")+" CERTIFICATE_BLOCK_LENGTH=3" :
+                                  " KAPPA=30 ASSIGNMENT=ENTMAX15 CERTIFIED CERTIFICATE_EVENTS CERTIFICATE_SKIN="+std::string(gpu ? "0.035" : "0.02")+" CERTIFICATE_RADIUS="+(gpu ? "0.35" : "0.25")+" CERTIFICATE_BLOCK_LENGTH=0.3";
       System preset(" KSV",true,false,id++,false,"",gpu,unit);
       System explicitOptions(expansion,true,false,id++,false,"",gpu,unit);
-      for(double& value:preset.x) { value*=0.1; }
-      for(double& value:preset.box) { value*=0.1; }
+      for(double& value:preset.x) {
+        value*=0.1;
+      }
+      for(double& value:preset.box) {
+        value*=0.1;
+      }
       explicitOptions.x=preset.x;
       explicitOptions.box=preset.box;
       for(int frame=0; frame<4; ++frame) {
         preset.x[12]+=.003;
-        if(frame==2) { preset.x[13]+=preset.box[4]; }
-        if(frame==3) { preset.box[0]*=1.001; }
+        if(frame==2) {
+          preset.x[13]+=preset.box[4];
+        }
+        if(frame==3) {
+          preset.box[0]*=1.001;
+        }
         explicitOptions.x=preset.x;
         explicitOptions.box=preset.box;
-        preset.evaluate(frame); explicitOptions.evaluate(frame);
-        for(unsigned j=0; j<36; ++j) { sharing=std::max(sharing,std::abs(preset.f[j]-explicitOptions.f[j])); }
-        for(unsigned j=0; j<5; ++j) { sharing=std::max(sharing,std::abs(preset.values[j]-explicitOptions.values[j])); }
-        for(unsigned j=0; j<9; ++j) { sharing=std::max(sharing,std::abs(preset.virial[j]-explicitOptions.virial[j])); }
+        preset.evaluate(frame);
+        explicitOptions.evaluate(frame);
+        for(unsigned j=0; j<36; ++j) {
+          sharing=std::max(sharing,std::abs(preset.f[j]-explicitOptions.f[j]));
+        }
+        for(unsigned j=0; j<5; ++j) {
+          sharing=std::max(sharing,std::abs(preset.values[j]-explicitOptions.values[j]));
+        }
+        for(unsigned j=0; j<9; ++j) {
+          sharing=std::max(sharing,std::abs(preset.virial[j]-explicitOptions.virial[j]));
+        }
       }
     }
   }
@@ -154,6 +173,49 @@ int main() {
     }
   }
   double certificateError=0.0;
+  const auto compare=[&](const System& full,const System& certified) {
+    const auto check=[&](const auto& a,const auto& b) {
+      for(unsigned k=0; k<a.size(); ++k) {
+        const double e=std::abs(a[k]-b[k]);
+        certificateError=std::isfinite(e) ? std::max(certificateError,e) : INFINITY;
+      }
+    };
+    check(full.f,certified.f);
+    check(full.virial,certified.virial);
+    check(full.values,certified.values);
+  };
+  // Move from singleton owners with nonzero direct distance forces to
+  // shared supports and back. Exercise both sides of the combined skin
+  // bound and opposite center/assigned motion on the same trial step.
+  for(const bool device: {
+        false,true
+      }) {
+    const std::string options=" KAPPA=3 ASSIGNMENT=ENTMAX15";
+    System full(options,true,true,id++,false,"",false);
+    System certified(options+" CERTIFIED CERTIFICATE_SKIN=0.5 CERTIFICATE_RADIUS=4"+
+                     (device ? " CERTIFICATE_DEVICE CERTIFICATE_EVENTS" : ""),true,true,id++);
+    // Center 2 is initially outside atom 5's candidate list.
+    full.x[3]=3.95;
+    const auto initial=full.x;
+    const std::array<unsigned,8> owners{{0,0,0,1,2,2,3,3}};
+    for(const double shift: {
+          0.,0.7,0.89,0.91,1.4,0.,1.4,0.
+        }) {
+      full.x=initial;
+      full.x[3]-=shift==0 ? 0 : 0.1;
+      for(unsigned atom=4; atom<12; ++atom) {
+        const unsigned center=owners[atom-4];
+        for(unsigned k=0; k<3; ++k) {
+          full.x[3*atom+k]=initial[3*center+k]+0.05;
+        }
+      }
+      full.x[12]+=shift;
+      certified.x=full.x;
+      full.evaluate();
+      certified.evaluate();
+      compare(full,certified);
+    }
+  }
   for(const bool nopbc: {
         false,true
       }) {
@@ -187,15 +249,7 @@ int main() {
           certified.box=full.box;
           full.evaluate();
           certified.evaluate(); // repeated same-step coordinates must be rechecked
-          for(unsigned k=0; k<full.f.size(); ++k) {
-            certificateError=std::max(certificateError,std::abs(full.f[k]-certified.f[k]));
-          }
-          for(unsigned k=0; k<full.virial.size(); ++k) {
-            certificateError=std::max(certificateError,std::abs(full.virial[k]-certified.virial[k]));
-          }
-          for(unsigned k=0; k<full.values.size(); ++k) {
-            certificateError=std::max(certificateError,std::abs(full.values[k]-certified.values[k]));
-          }
+          compare(full,certified);
         }
       }
     }

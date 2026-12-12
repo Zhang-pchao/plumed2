@@ -43,6 +43,7 @@
 #include <vector>
 #include <array>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <numeric>
 #include <sstream>
@@ -364,18 +365,115 @@ __global__ void backwardCenterKernel(Data data) {
 
 using DistanceRow = colvar::ReactiveVoronoiDistanceBackend::Row;
 
-// Each warp owns one center. Visit each pair from both endpoints to gather
-// derivatives without floating-point atomics. Only its first endpoint tallies
-// the value and virial. Keep the input orientation even at a half-box tie.
+// A stripe spans whole warp cycles. For a pair in different stripes the
+// earlier row computes both endpoints' contributions. The later row needs
+// only the length (for its sensitivity) and its three gradient components.
+constexpr int stripeWidth=384;
+static_assert(stripeWidth%neighborThreads==0);
+struct RowStripe {
+  int begin, end;
+  double4* pairs;
+  double4* partials;
+};
+
+// Optional linear workspace. Avoid trading FP64 arithmetic for global memory
+// traffic on devices with fast double precision, or for short selections.
+class RowWorkspace {
+#ifndef __HIP__
+  std::unique_ptr<double4,decltype(&cudaFree)> storage_ {nullptr,cudaFree};
+  int ratio_=-1;
+  size_t capacity_=0;
+#endif
+public:
+  double4* acquire(int device, size_t count) {
+#ifndef __HIP__
+    constexpr size_t maxBytes=256*1024*1024;
+    constexpr size_t elementsPerRow=stripeWidth+neighborThreads;
+    constexpr size_t chunk=1024;
+    const size_t rows=(count+chunk-1)/chunk*chunk;
+    if(count<2048 || rows>maxBytes/(elementsPerRow*sizeof(double4))) {
+      return nullptr;
+    }
+    if(ratio_<0) {
+      const auto status=cudaDeviceGetAttribute(&ratio_,cudaDevAttrSingleToDoublePrecisionPerfRatio,device);
+      if(status==cudaErrorInvalidValue || status==cudaErrorNotSupported) {
+        // A runtime without this device attribute can still evaluate direct rows.
+        cudaGetLastError();
+        ratio_=0;
+      } else {
+        cudaCheck(status,"query FP32 to FP64 throughput ratio");
+      }
+    }
+    if(ratio_<32) {
+      return nullptr;
+    }
+    if(rows>capacity_) {
+      storage_.reset();
+      capacity_=0;
+      double4* buffer=nullptr;
+      const auto status=cudaMalloc(&buffer,rows*elementsPerRow*sizeof(double4));
+      if(status==cudaErrorMemoryAllocation) {
+        // This optimization is optional. Clear the allocation failure and
+        // keep using direct rows for the remaining lifetime of this backend.
+        cudaGetLastError();
+        ratio_=0;
+        return nullptr;
+      }
+      cudaCheck(status,"allocate distance stripe");
+      storage_.reset(buffer);
+      capacity_=rows;
+    }
+    return storage_.get();
+#else
+    return nullptr;
+#endif
+  }
+};
+
+// Adjacent threads read adjacent later rows. Each thread carries one lane
+// across stripes, in the same partner order as a direct row. Multiply the
+// length here to retain the original fused multiply-add for the sensitivity.
+__global__ void accumulateStripe(const unsigned* selection, const double* defects,
+                                 int count, RowStripe stripe) {
+  const int row=stripe.end+blockIdx.x*blockDim.x+threadIdx.x;
+  if(row>=count) {
+    return;
+  }
+  const int lane=blockIdx.y;
+  const int index=lane*count+row;
+  double4 sum=stripe.begin ? stripe.partials[index] : double4{};
+  for(int i=lane; i<stripeWidth; i+=neighborThreads) {
+    const double4 pair=stripe.pairs[i*count+row];
+    sum.x-=pair.x*defects[selection[stripe.begin+i]];
+    sum.y+=pair.y;
+    sum.z+=pair.z;
+    sum.w+=pair.w;
+  }
+  stripe.partials[index]=sum;
+}
+
+// Each warp owns one center. Only the first endpoint tallies the value and
+// virial. Keep the input orientation even at a half-box tie. Direct rows and
+// pairs within a stripe visit both endpoints without floating-point atomics.
+template<bool chord, bool reuse=false>
 __global__ void distanceRowsKernel(Data data, const unsigned* selection, int firstSize,
-                                   int count, const double* defects, DistanceRow* rows) {
-  const int row=blockIdx.x;
+                                   int count, const double* defects, DistanceRow* rows, double epsilon,
+                                   RowStripe stripe) {
+  const int start=reuse ? stripe.begin : 0;
+  const int row=start+blockIdx.x;
   const unsigned center=selection[row];
   const bool within=(firstSize==count);
   const int begin=within || row>=firstSize ? 0 : firstSize;
   const int end=within || row<firstSize ? count : firstSize;
   DistanceRow sum{};
-  for(int other=begin+threadIdx.x; other<end; other+=blockDim.x) {
+  if(reuse && start) {
+    const double4 partial=stripe.partials[threadIdx.x*count+row];
+    sum.sensitivity=partial.x;
+    sum.gradient[0]=partial.y;
+    sum.gradient[1]=partial.z;
+    sum.gradient[2]=partial.w;
+  }
+  for(int other=begin+start+threadIdx.x; other<end; other+=blockDim.x) {
     if(other==row) {
       continue;
     }
@@ -383,6 +481,44 @@ __global__ void distanceRowsKernel(Data data, const unsigned* selection, int fir
     const unsigned partner=selection[other];
     const unsigned i=first ? center : partner;
     const unsigned k=first ? partner : center;
+    const bool save=reuse && other>=stripe.end;
+    const int index=blockIdx.x*count+other;
+    if constexpr(chord) {
+      // In an orthorhombic box the chord on an axis is L sin(pi s)/pi.
+      // Its derivative is cos(pi s). At fixed fractional coordinates only
+      // the three diagonal strains change the cell-vector lengths.
+      constexpr double pi=3.14159265358979323846;
+      double arc[3], cosine[3], squared=0;
+      for(int axis=0; axis<3; ++axis) {
+        const double dx=data.positions[3*k+axis]-data.positions[3*i+axis];
+        const double s=__dmul_rn(dx,data.inverseBox[axis]);
+        double sine;
+        sincos(pi*(s-nearbyint(s)),&sine,&cosine[axis]);
+        arc[axis]=data.box[axis]*sine/pi;
+        squared+=arc[axis]*arc[axis];
+      }
+      const double norm=sqrt(squared+epsilon*epsilon);
+      const double length=squared/(norm+epsilon);
+      const double product=defects[i]*defects[k];
+      double opposite[3];
+      sum.sensitivity-=length*defects[partner];
+      if(first) {
+        sum.value-=product*length;
+      }
+      for(int axis=0; axis<3; ++axis) {
+        const double scaled=product*arc[axis]/norm;
+        const double gradient=scaled*cosine[axis];
+        opposite[axis]=-gradient;
+        sum.gradient[axis]+=first ? gradient : -gradient;
+        if(first) {
+          sum.virial[4*axis]+=scaled*arc[axis];
+        }
+      }
+      if(save) {
+        stripe.pairs[index]=make_double4(length,opposite[0],opposite[1],opposite[2]);
+      }
+      continue;
+    }
     double displacement[3], squared=0;
     for(int axis=0; axis<3; ++axis) {
       double dx=data.positions[3*k+axis]-data.positions[3*i+axis];
@@ -395,18 +531,26 @@ __global__ void distanceRowsKernel(Data data, const unsigned* selection, int fir
     const double length=sqrt(squared);
     if(!isfinite(length) || length<=DBL_EPSILON) {
       atomicMin(data.invalid,0ULL);
+      if(save) {
+        stripe.pairs[index]=double4{};
+      }
       continue;
     }
     sum.sensitivity-=length*defects[partner];
     const double factor=-defects[i]*defects[k]/length;
+    double opposite[3];
     for(int a=0; a<3; ++a) {
       const double gradient=factor*displacement[a];
+      opposite[a]=gradient;
       sum.gradient[a]+=first ? -gradient : gradient;
       if(first) {
         for(int b=0; b<3; ++b) {
           sum.virial[3*a+b]-=gradient*displacement[b];
         }
       }
+    }
+    if(save) {
+      stripe.pairs[index]=make_double4(length,opposite[0],opposite[1],opposite[2]);
     }
     if(first) {
       sum.value-=length*defects[i]*defects[k];
@@ -426,8 +570,8 @@ __global__ void distanceRowsKernel(Data data, const unsigned* selection, int fir
   }
 }
 
-class ReactiveVoronoiCuda : public colvar::ReactiveVoronoiBackend,
-  public colvar::ReactiveVoronoiDistanceBackend {
+class ReactiveVoronoiCuda : public colvar::ReactiveVoronoiAccumulatingBackend,
+  public colvar::ReactiveVoronoiChordBackend {
 protected:
   /// Declared first, so that it is destroyed last: the destructor enters it, so
   /// that the buffers are freed on their GPU, and the GPU of the caller is given
@@ -443,11 +587,14 @@ protected:
   deviceBuffer<double> normalization_;
   deviceBuffer<double> sensitivity_;
   deviceBuffer<double> mean_;
+  // Preserve the complete index order, including changes in sparse active sets.
+  std::vector<unsigned> uploadedSelection_;
   deviceBuffer<unsigned> distanceSelection_;
   deviceBuffer<DistanceRow> distanceRows_;
+  RowWorkspace rowWorkspace_;
   deviceBuffer<double> derivatives_;
+  pinnedBuffer<double> hostGradientAndVirial_;
   deviceBuffer<double> virialPartials_;
-  deviceBuffer<double> virial_;
   deviceBuffer<unsigned long long> invalid_;
   // pinned host copies of occupancy and invalid, written by the queued forward pass
   // (a copy to pageable memory would wait for the kernel)
@@ -480,12 +627,24 @@ protected:
     normalization_.resize(numAssigned_);
     sensitivity_.resize(numCenters_);
     mean_.resize(numAssigned_);
-    derivatives_.resize(3*numAtoms);
+    derivatives_.resize(3*numAtoms+9);
     virialPartials_.resize(9*static_cast<size_t>(numAssigned_));
-    virial_.resize(9);
     invalid_.resize(1);
+    hostGradientAndVirial_.resize(3*numAtoms+9);
     hostOccupancy_.resize(numCenters_);
     hostInvalid_.resize(1);
+  }
+
+  void finishBackward(size_t nderiv, double* virial) {
+    // Both outputs finish on the same stream. Stage one contiguous transfer so
+    // that pageable output arrays do not force separate host waits.
+    CUDAHELPERS::reducePartials<double><<<9,CUDAHELPERS::reducePartialsThreads,0,stream_>>>(
+      virialPartials_.data(),numAssigned_,derivatives_.data()+nderiv);
+    cudaCheck(cudaGetLastError(),"backward kernels");
+    cudaCheck(cudaMemcpyAsync(hostGradientAndVirial_.data(),derivatives_.data(),(nderiv+9)*sizeof(double),
+                              cudaMemcpyDeviceToHost,stream_),"copy derivatives and virial");
+    cudaCheck(cudaStreamSynchronize(stream_),"cudaStreamSynchronize");
+    std::copy_n(hostGradientAndVirial_.data()+nderiv,9,virial);
   }
 
   // queues the forward pass, finishForward waits for it
@@ -641,32 +800,105 @@ public:
 
   void distanceRows(const std::vector<unsigned>& selection, unsigned firstSize,
                     const std::vector<double>& defects, std::vector<DistanceRow>& rows) override {
+    evaluateRows<false>(selection,firstSize,defects,0.0,rows);
+  }
+
+  void chordRows(const std::vector<unsigned>& selection, unsigned firstSize,
+                 const std::vector<double>& defects, double epsilon, std::vector<DistanceRow>& rows) override {
+    evaluateRows<true>(selection,firstSize,defects,epsilon,rows);
+  }
+
+  template<bool chord>
+  void evaluateRows(const std::vector<unsigned>& selection, unsigned firstSize,
+                    const std::vector<double>& defects, double epsilon, std::vector<DistanceRow>& rows) {
     HostWallTimer timer(distanceSeconds_);
     CUDAHELPERS::deviceGuard guard(device_);
-    distanceSelection_.resize(selection.size());
     distanceRows_.resize(selection.size());
     rows.resize(selection.size());
-    cudaCheck(cudaMemcpyAsync(distanceSelection_.data(),selection.data(),selection.size()*sizeof(unsigned),
-                              cudaMemcpyHostToDevice,stream_),"copy distance groups");
+    const bool selectionChanged=uploadedSelection_!=selection;
+    if(selectionChanged) {
+      // Growing the device buffer can discard the previous selection.
+      uploadedSelection_.clear();
+      distanceSelection_.resize(selection.size());
+      cudaCheck(cudaMemcpyAsync(distanceSelection_.data(),selection.data(),selection.size()*sizeof(unsigned),
+                                cudaMemcpyHostToDevice,stream_),"copy distance groups");
+    }
     // The backward pass uploads its own sensitivity before it reads this buffer.
     cudaCheck(cudaMemcpyAsync(sensitivity_.data(),defects.data(),defects.size()*sizeof(double),
                               cudaMemcpyHostToDevice,stream_),"copy defects");
-    distanceRowsKernel<<<selection.size(),neighborThreads,0,stream_>>>(
-      data_,distanceSelection_.data(),firstSize,selection.size(),sensitivity_.data(),distanceRows_.data());
-    cudaCheck(cudaGetLastError(),"distance rows kernel");
+    const int count=selection.size();
+    double4* buffer=firstSize==selection.size() ? rowWorkspace_.acquire(device_,selection.size()) : nullptr;
+    if(buffer) {
+      for(int start=0; start<count; start+=stripeWidth) {
+        const int end=std::min(count,start+stripeWidth);
+        RowStripe stripe{start,end,buffer,buffer+stripeWidth*count};
+        distanceRowsKernel<chord,true><<<end-start,neighborThreads,0,stream_>>>(
+          data_,distanceSelection_.data(),firstSize,count,sensitivity_.data(),distanceRows_.data(),epsilon,stripe);
+        cudaCheck(cudaGetLastError(),"striped distance rows kernel");
+        if(end<count) {
+          const dim3 grid((count-end+denseThreads-1)/denseThreads,neighborThreads);
+          accumulateStripe<<<grid,denseThreads,0,stream_>>>(distanceSelection_.data(),sensitivity_.data(),count,stripe);
+          cudaCheck(cudaGetLastError(),"accumulate distance stripe");
+        }
+      }
+    } else {
+      distanceRowsKernel<chord><<<count,neighborThreads,0,stream_>>>(
+        data_,distanceSelection_.data(),firstSize,count,sensitivity_.data(),distanceRows_.data(),epsilon,RowStripe{});
+      cudaCheck(cudaGetLastError(),"distance rows kernel");
+    }
     cudaCheck(cudaMemcpyAsync(rows.data(),distanceRows_.data(),rows.size()*sizeof(DistanceRow),
                               cudaMemcpyDeviceToHost,stream_),"copy distance rows");
     cudaCheck(cudaMemcpyAsync(hostInvalid_.data(),invalid_.data(),sizeof(unsigned long long),
                               cudaMemcpyDeviceToHost,stream_),"copy distance status");
     cudaCheck(cudaStreamSynchronize(stream_),"cudaStreamSynchronize");
+    if(selectionChanged) {
+      uploadedSelection_=selection;
+    }
     if(hostInvalid_[0]!=noFailure) {
       throw std::runtime_error("a GROUP1-GROUP2 center distance is zero or non-finite");
     }
   }
 
-  void backward(const double* sensitivity, double* derivatives, double* virial) override {
+  void backward(const double* sensitivity, double* derivatives, double* virial) final {
+    std::fill_n(derivatives,3*(static_cast<size_t>(numCenters_)+numAssigned_),0.0);
+    contract(sensitivity,virial,[&](size_t atom,const double* gradient) {
+      std::copy_n(gradient,3,derivatives+3*atom);
+    });
+  }
+
+  void addAtomGradients(const double* sensitivity, std::vector<Vector>& gradients,
+                        double* virial) final {
+    if(gradients.size()!=static_cast<size_t>(numCenters_)+numAssigned_) {
+      throw std::invalid_argument("invalid reactive Voronoi gradient size");
+    }
+    contract(sensitivity,virial,[&](size_t atom,const double* gradient) {
+      for(unsigned k=0; k<3; ++k) {
+        gradients[atom][k]+=gradient[k];
+      }
+    });
+  }
+
+private:
+  // A null map means dense output. Sparse maps are valid until the next
+  // forward pass and are shared across all contractions of this assignment.
+  template<class Apply>
+  void contract(const double* sensitivity, double* virial, Apply apply) {
+    const unsigned* slots=nullptr;
+    if(!computeGradients(sensitivity,virial,slots)) {
+      std::fill_n(virial,9,0.0);
+      return;
+    }
+    const size_t atoms=static_cast<size_t>(numCenters_)+numAssigned_;
+    for(size_t atom=0; atom<atoms; ++atom) {
+      if(!slots || slots[atom]) {
+        const size_t row=slots ? slots[atom]-1 : atom;
+        apply(atom,hostGradientAndVirial_.data()+3*row);
+      }
+    }
+  }
+
+  virtual bool computeGradients(const double* sensitivity, double* virial, const unsigned*&) {
     CUDAHELPERS::deviceGuard guard(device_);
-    const size_t numAtoms=static_cast<size_t>(numCenters_)+numAssigned_;
     cudaCheck(cudaMemcpyAsync(sensitivity_.data(),sensitivity,numCenters_*sizeof(double),
                               cudaMemcpyHostToDevice,stream_),"cudaMemcpyAsync");
     // every derivative and component of the virial is written by the kernels
@@ -677,14 +909,8 @@ public:
       backwardAssignedKernel<denseThreads,false><<<numAssigned_,denseThreads,0,stream_>>>(data_);
       backwardCenterKernel<denseThreads,false><<<numCenters_,denseThreads,0,stream_>>>(data_);
     }
-    CUDAHELPERS::reducePartials<double><<<9,CUDAHELPERS::reducePartialsThreads,0,stream_>>>(
-      virialPartials_.data(),numAssigned_,virial_.data());
-    cudaCheck(cudaGetLastError(),"backward kernels");
-    cudaCheck(cudaMemcpyAsync(derivatives,derivatives_.data(),3*numAtoms*sizeof(double),
-                              cudaMemcpyDeviceToHost,stream_),"cudaMemcpyAsync");
-    cudaCheck(cudaMemcpyAsync(virial,virial_.data(),9*sizeof(double),
-                              cudaMemcpyDeviceToHost,stream_),"cudaMemcpyAsync");
-    cudaCheck(cudaStreamSynchronize(stream_),"cudaStreamSynchronize");
+    finishBackward(3*(static_cast<size_t>(numCenters_)+numAssigned_),virial);
+    return true;
   }
 };
 
@@ -714,7 +940,13 @@ struct EntmaxData {
   int* support;
   int* supportCount;
   double* pairDerivatives;
+  // One-based output slots for atoms with assignment derivatives. The
+  // trailing element counts packed rows. Allocation order never affects a
+  // sum: each atom writes its own gradient and virials keep the dense order.
   unsigned* active;
+  __device__ void allocateSlot(int atom) const {
+    active[atom]=1+atomicAdd(active+base.numCenters+base.numAssigned,1u);
+  }
 };
 
 // Device monitor reduces per-atom displacement and coordinate scale. Only block
@@ -744,7 +976,7 @@ __global__ void entmaxMonitor(Data d, const double* reference, bool haveReferenc
   }
   const double motion=sqrt(squared);
   partial[0][lane]=atom<d.numCenters ? motion : 0;
-  partial[1][lane]=motion;
+  partial[1][lane]=atom>=d.numCenters ? motion : 0;
   partial[2][lane]=scale;
   partial[3][lane]=bad;
   __syncthreads();
@@ -858,6 +1090,12 @@ __global__ void entmaxColumns(EntmaxData d) {
     }
   }
   d.supportCount[a]=active;
+  if(active>1) {
+    d.allocateSlot(data.numCenters+a);
+    for(int q=0; q<active; ++q) {
+      atomicExch(d.active+data.candidateCenters[d.support[begin+q]],1u);
+    }
+  }
 }
 
 __global__ void entmaxOccupancy(EntmaxData d) {
@@ -869,14 +1107,14 @@ __global__ void entmaxOccupancy(EntmaxData d) {
     return;
   }
   double sum=0;
-  unsigned active=0;
   for(int q=d.base.centerOffsets[c]; q<d.base.centerOffsets[c+1]; ++q) {
-    const double w=d.weights[d.centerEntries[q]];
-    sum+=w;
-    active=active || (w>0 && w<1);
+    sum+=d.weights[d.centerEntries[q]];
   }
   d.base.occupancy[c]=sum;
-  d.active[c]=active;
+  // All columns have finished marking centers. Assign each one exactly once.
+  if(d.active[c]) {
+    d.allocateSlot(c);
+  }
 }
 
 __global__ void entmaxBackwardAssigned(EntmaxData d) {
@@ -912,8 +1150,11 @@ __global__ void entmaxBackwardAssigned(EntmaxData d) {
       }
     }
   }
-  for(int i=0; i<3; ++i) {
-    data.derivatives[3*(data.numCenters+a)+i]=force[i];
+  const unsigned slot=d.active[data.numCenters+a];
+  if(slot) {
+    for(int i=0; i<3; ++i) {
+      data.derivatives[3*static_cast<size_t>(slot-1)+i]=force[i];
+    }
   }
   for(int i=0; i<9; ++i) {
     data.virialPartials[i*data.numAssigned+a]=virial[i];
@@ -928,6 +1169,10 @@ __global__ void entmaxBackwardCenters(EntmaxData d) {
   if(c>=d.base.numCenters) {
     return;
   }
+  const unsigned slot=d.active[c];
+  if(!slot) {
+    return;
+  }
   double gradient[3]= {};
   for(int q=d.base.centerOffsets[c]; q<d.base.centerOffsets[c+1]; ++q) {
     const int p=d.centerEntries[q];
@@ -936,12 +1181,12 @@ __global__ void entmaxBackwardCenters(EntmaxData d) {
     }
   }
   for(int i=0; i<3; ++i) {
-    d.base.derivatives[3*c+i]=gradient[i];
+    d.base.derivatives[3*static_cast<size_t>(slot-1)+i]=gradient[i];
   }
 }
 
 class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
-  public colvar::ReactiveVoronoiEntmaxBackend {
+  public colvar::ReactiveVoronoiExactSupportBackend {
   using Cell=std::array<long long,3>;
   struct Hash {
     size_t operator()(const Cell& c) const {
@@ -973,6 +1218,7 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
   unsigned long forwardCalls_=0;
   double forwardSeconds_=0.0, epochSeconds_=0.0, monitorSeconds_=0.0, eventSeconds_=0.0;
   bool useEvents_=false;
+  bool clearPairDerivatives_=true;
   colvar::ReactiveVoronoiCertificateEvents events_;
   deviceBuffer<int> workColumns_;
   pinnedBuffer<int> hostWorkColumns_;
@@ -1123,23 +1369,26 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
           inspect();
           // Omitted centers are at least radius away at the epoch. Relative motion
           // can reduce an omitted-vs-nearest distance gap by at most 4*skin.
-          if(local && first+2/data_.kappa+4*skin+guard<radius) {
+          row.local=local && first+2/data_.kappa+4*skin+guard<radius;
+          if(row.local) {
             second=std::min(second,radius);
-            // The same coverage bound proves that centers outside the sphere
-            // cannot enter support anywhere in this epoch. Keep center order.
-            size_t kept=0;
-            for(size_t p=0; p<candidates.size(); ++p) {
-              if(candidateDistances[p]<radius) {
-                candidates[kept++]=candidates[p];
-              }
-            }
-            candidates.resize(kept);
-            row.local=true;
           } else {
             candidates.resize(nc);
             std::iota(candidates.begin(),candidates.end(),0);
             inspect();
-            row.local=false;
+          }
+          if(local) {
+            // Each distance can change by 2*skin before the epoch expires.
+            // A gap above 2/kappa + 4*skin excludes this site throughout
+            // the epoch, even if finding the nearest site took a full scan.
+            const double limit=first+2/data_.kappa+4*skin+guard;
+            size_t kept=0;
+            for(size_t p=0; p<candidates.size(); ++p) {
+              if(candidateDistances[p]<=limit) {
+                candidates[kept++]=candidates[p];
+              }
+            }
+            candidates.resize(kept);
           }
           row.owner=owner;
           row.first=first;
@@ -1279,8 +1528,8 @@ public:
     monitorSummary_.resize(4*((centers+assigned+127)/128));
     hostMonitorSummary_.resize(4*((centers+assigned+127)/128));
     supportCount_.resize(assigned);
-    active_.resize(centers);
-    hostActive_.resize(centers);
+    active_.resize(static_cast<size_t>(centers)+assigned+1);
+    hostActive_.resize(active_.size());
     workColumns_.resize(assigned);
     hostWorkColumns_.resize(assigned);
   }
@@ -1333,7 +1582,7 @@ public:
         scale=std::max(scale,data_.box[k]);
       }
     }
-    double maxCenter=0.,maxMovement=0.;
+    double maxCenter=0.,maxAssigned=0.;
     const auto monitorStart=std::chrono::steady_clock::now();
     if(deviceMonitor) {
       data_.positions=positions_.data();
@@ -1345,13 +1594,12 @@ public:
       cudaCheck(cudaStreamSynchronize(stream_),"wait Entmax monitor");
       for(int b=0; b<monitorBlocks; ++b) {
         maxCenter=std::max(maxCenter,hostMonitorSummary_[4*b]);
-        maxMovement=std::max(maxMovement,hostMonitorSummary_[4*b+1]);
+        maxAssigned=std::max(maxAssigned,hostMonitorSummary_[4*b+1]);
         scale=std::max(scale,hostMonitorSummary_[4*b+2]);
         if(hostMonitorSummary_[4*b+3]) {
           throw std::runtime_error("Entmax encountered non-finite coordinates");
         }
       }
-      reset=reset || maxMovement>skin;
     } else {
       for(int i=0; i<3*atoms; ++i) {
         if(!std::isfinite(x[i])) {
@@ -1364,16 +1612,20 @@ public:
         for(int i=0; i<atoms; ++i) {
           const double motion=hostDistance(referencePositions_.data(),i,x,i);
           movementHost_[i]=motion;
-          maxMovement=std::max(maxMovement,motion);
-          reset=reset || motion>skin;
-          if(i<numCenters_) {
-            maxCenter=std::max(maxCenter,motion);
-          }
+          double& bound=i<numCenters_ ? maxCenter : maxAssigned;
+          bound=std::max(bound,motion);
         }
       }
     }
     monitorSeconds_+=std::chrono::duration<double>(std::chrono::steady_clock::now()-monitorStart).count();
     const double numericalGuard=128*DBL_EPSILON*scale;
+    // Each distance changes by at most maxCenter+maxAssigned. The
+    // 4*skin gap covers twice this sum. Beyond the per-atom skin, reuse
+    // the epoch only if the combined bound still fits with a guard.
+    if(std::max(maxCenter,maxAssigned)>skin &&
+        !(maxCenter+maxAssigned+referenceGuard_<2*skin)) {
+      reset=true;
+    }
     reset=reset || numericalGuard>referenceGuard_;
     if(reset) {
       referenceGuard_=256*DBL_EPSILON*std::max(scale,skin);
@@ -1385,7 +1637,7 @@ public:
         std::fill(movementHost_.begin(),movementHost_.end(),0.);
       }
       maxCenter=0.;
-      maxMovement=0.;
+      maxAssigned=0.;
     }
     // A few densely packed blocks leave almost all SMs idle on small systems.
     // Distribute independent columns/rows across single-warp blocks there;
@@ -1395,7 +1647,7 @@ public:
     entmax_.workCount=numAssigned_;
     if(events) {
       HostWallTimer eventTimer(eventSeconds_);
-      const bool changed=events_.advance(maxMovement);
+      const bool changed=events_.advance(std::max(maxCenter,maxAssigned));
       entmax_.workCount=events_.active().size();
       if((changed || reset) && entmax_.workCount) {
         cudaCheck(cudaStreamSynchronize(stream_),"retire previous Entmax event upload");
@@ -1439,11 +1691,13 @@ public:
     entmax_.support=support_.data();
     entmax_.supportCount=supportCount_.data();
     entmax_.pairDerivatives=pairDerivatives_.data();
+    clearPairDerivatives_=true;
     entmax_.active=active_.data();
     if(!deviceMonitor) {
       cudaCheck(cudaMemcpyAsync(positions_.data(),x,3*atoms*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax positions");
       cudaCheck(cudaMemcpyAsync(movement_.data(),movementHost_.data(),atoms*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax movement");
     }
+    cudaCheck(cudaMemsetAsync(active_.data(),0,active_.size()*sizeof(unsigned),stream_),"clear Entmax derivative support");
     cudaCheck(cudaMemsetAsync(weights_.data(),0,pairs_*sizeof(double),stream_),"clear Entmax weights");
     cudaCheck(cudaMemsetAsync(invalid_.data(),0xff,sizeof(unsigned long long),stream_),"clear Entmax error");
     if(events) {
@@ -1457,23 +1711,38 @@ public:
     entmaxOccupancy<<<entmax_.scatter ? numCenters_ : (numCenters_+127)/128,entmax_.scatter ? 32 : 128,0,stream_>>>(entmax_);
     cudaCheck(cudaGetLastError(),"Entmax forward kernels");
     cudaCheck(cudaMemcpyAsync(hostOccupancy_.data(),occupancy_.data(),numCenters_*sizeof(double),cudaMemcpyDeviceToHost,stream_),"Entmax occupancy");
-    cudaCheck(cudaMemcpyAsync(hostActive_.data(),active_.data(),numCenters_*sizeof(unsigned),cudaMemcpyDeviceToHost,stream_),"Entmax derivative support");
+    cudaCheck(cudaMemcpyAsync(hostActive_.data(),active_.data(),active_.size()*sizeof(unsigned),cudaMemcpyDeviceToHost,stream_),"Entmax derivative support");
     cudaCheck(cudaMemcpyAsync(hostInvalid_.data(),invalid_.data(),sizeof(unsigned long long),cudaMemcpyDeviceToHost,stream_),"Entmax error");
   }
 
-  void backward(const double* sensitivity,double* derivatives,double* virial) override {
+private:
+  bool computeGradients(const double* sensitivity, double* virial, const unsigned*& slots) override {
     HostWallTimer timer(backwardSeconds_);
+    // A singleton column has zero Jacobian. If every multi-support site
+    // has zero sensitivity, the entire assignment contraction vanishes.
+    bool needsBackward=false;
+    for(int c=0; c<numCenters_; ++c) {
+      if(hostActive_[c] && sensitivity[c]!=0.0) {
+        needsBackward=true;
+        break;
+      }
+    }
+    if(!needsBackward) {
+      return false;
+    }
     CUDAHELPERS::deviceGuard guard(device_);
     cudaCheck(cudaMemcpyAsync(sensitivity_.data(),sensitivity,numCenters_*sizeof(double),cudaMemcpyHostToDevice,stream_),"Entmax sensitivities");
-    cudaCheck(cudaMemsetAsync(pairDerivatives_.data(),0,3*pairs_*sizeof(double),stream_),"clear Entmax pair derivatives");
+    // All consumers of this forward pass use the same support. Each
+    // contraction overwrites every supported entry, even for zero sensitivity.
+    if(clearPairDerivatives_) {
+      cudaCheck(cudaMemsetAsync(pairDerivatives_.data(),0,3*pairs_*sizeof(double),stream_),"clear Entmax pair derivatives");
+      clearPairDerivatives_=false;
+    }
     entmaxBackwardAssigned<<<entmax_.scatter ? numAssigned_ : (numAssigned_+127)/128,entmax_.scatter ? 32 : 128,0,stream_>>>(entmax_);
     entmaxBackwardCenters<<<entmax_.scatter ? numCenters_ : (numCenters_+127)/128,entmax_.scatter ? 32 : 128,0,stream_>>>(entmax_);
-    CUDAHELPERS::reducePartials<double><<<9,CUDAHELPERS::reducePartialsThreads,0,stream_>>>(
-      virialPartials_.data(),numAssigned_,virial_.data());
-    cudaCheck(cudaGetLastError(),"Entmax backward kernels");
-    cudaCheck(cudaMemcpyAsync(derivatives,derivatives_.data(),3*(numCenters_+numAssigned_)*sizeof(double),cudaMemcpyDeviceToHost,stream_),"Entmax derivatives");
-    cudaCheck(cudaMemcpyAsync(virial,virial_.data(),9*sizeof(double),cudaMemcpyDeviceToHost,stream_),"Entmax virial");
-    cudaCheck(cudaStreamSynchronize(stream_),"wait Entmax backward");
+    slots=hostActive_.data();
+    finishBackward(3*static_cast<size_t>(slots[numCenters_+numAssigned_]),virial);
+    return true;
   }
 };
 
