@@ -43,6 +43,7 @@
 #include <vector>
 #include <array>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <numeric>
 #include <sstream>
@@ -364,19 +365,115 @@ __global__ void backwardCenterKernel(Data data) {
 
 using DistanceRow = colvar::ReactiveVoronoiDistanceBackend::Row;
 
-// Each warp owns one center. Visit each pair from both endpoints to gather
-// derivatives without floating-point atomics. Only its first endpoint tallies
-// the value and virial. Keep the input orientation even at a half-box tie.
-template<bool chord>
+// A stripe spans whole warp cycles. For a pair in different stripes the
+// earlier row computes both endpoints' contributions. The later row needs
+// only the length (for its sensitivity) and its three gradient components.
+constexpr int stripeWidth=384;
+static_assert(stripeWidth%neighborThreads==0);
+struct RowStripe {
+  int begin, end;
+  double4* pairs;
+  double4* partials;
+};
+
+// Optional linear workspace. Avoid trading FP64 arithmetic for global memory
+// traffic on devices with fast double precision, or for short selections.
+class RowWorkspace {
+#ifndef __HIP__
+  std::unique_ptr<double4,decltype(&cudaFree)> storage_ {nullptr,cudaFree};
+  int ratio_=-1;
+  size_t capacity_=0;
+#endif
+public:
+  double4* acquire(int device, size_t count) {
+#ifndef __HIP__
+    constexpr size_t maxBytes=256*1024*1024;
+    constexpr size_t elementsPerRow=stripeWidth+neighborThreads;
+    constexpr size_t chunk=1024;
+    const size_t rows=(count+chunk-1)/chunk*chunk;
+    if(count<2048 || rows>maxBytes/(elementsPerRow*sizeof(double4))) {
+      return nullptr;
+    }
+    if(ratio_<0) {
+      const auto status=cudaDeviceGetAttribute(&ratio_,cudaDevAttrSingleToDoublePrecisionPerfRatio,device);
+      if(status==cudaErrorInvalidValue || status==cudaErrorNotSupported) {
+        // A runtime without this device attribute can still evaluate direct rows.
+        cudaGetLastError();
+        ratio_=0;
+      } else {
+        cudaCheck(status,"query FP32 to FP64 throughput ratio");
+      }
+    }
+    if(ratio_<32) {
+      return nullptr;
+    }
+    if(rows>capacity_) {
+      storage_.reset();
+      capacity_=0;
+      double4* buffer=nullptr;
+      const auto status=cudaMalloc(&buffer,rows*elementsPerRow*sizeof(double4));
+      if(status==cudaErrorMemoryAllocation) {
+        // This optimization is optional. Clear the allocation failure and
+        // keep using direct rows for the remaining lifetime of this backend.
+        cudaGetLastError();
+        ratio_=0;
+        return nullptr;
+      }
+      cudaCheck(status,"allocate distance stripe");
+      storage_.reset(buffer);
+      capacity_=rows;
+    }
+    return storage_.get();
+#else
+    return nullptr;
+#endif
+  }
+};
+
+// Adjacent threads read adjacent later rows. Each thread carries one lane
+// across stripes, in the same partner order as a direct row. Multiply the
+// length here to retain the original fused multiply-add for the sensitivity.
+__global__ void accumulateStripe(const unsigned* selection, const double* defects,
+                                 int count, RowStripe stripe) {
+  const int row=stripe.end+blockIdx.x*blockDim.x+threadIdx.x;
+  if(row>=count) {
+    return;
+  }
+  const int lane=blockIdx.y;
+  const int index=lane*count+row;
+  double4 sum=stripe.begin ? stripe.partials[index] : double4{};
+  for(int i=lane; i<stripeWidth; i+=neighborThreads) {
+    const double4 pair=stripe.pairs[i*count+row];
+    sum.x-=pair.x*defects[selection[stripe.begin+i]];
+    sum.y+=pair.y;
+    sum.z+=pair.z;
+    sum.w+=pair.w;
+  }
+  stripe.partials[index]=sum;
+}
+
+// Each warp owns one center. Only the first endpoint tallies the value and
+// virial. Keep the input orientation even at a half-box tie. Direct rows and
+// pairs within a stripe visit both endpoints without floating-point atomics.
+template<bool chord, bool reuse=false>
 __global__ void distanceRowsKernel(Data data, const unsigned* selection, int firstSize,
-                                   int count, const double* defects, DistanceRow* rows, double epsilon) {
-  const int row=blockIdx.x;
+                                   int count, const double* defects, DistanceRow* rows, double epsilon,
+                                   RowStripe stripe) {
+  const int start=reuse ? stripe.begin : 0;
+  const int row=start+blockIdx.x;
   const unsigned center=selection[row];
   const bool within=(firstSize==count);
   const int begin=within || row>=firstSize ? 0 : firstSize;
   const int end=within || row<firstSize ? count : firstSize;
   DistanceRow sum{};
-  for(int other=begin+threadIdx.x; other<end; other+=blockDim.x) {
+  if(reuse && start) {
+    const double4 partial=stripe.partials[threadIdx.x*count+row];
+    sum.sensitivity=partial.x;
+    sum.gradient[0]=partial.y;
+    sum.gradient[1]=partial.z;
+    sum.gradient[2]=partial.w;
+  }
+  for(int other=begin+start+threadIdx.x; other<end; other+=blockDim.x) {
     if(other==row) {
       continue;
     }
@@ -384,6 +481,8 @@ __global__ void distanceRowsKernel(Data data, const unsigned* selection, int fir
     const unsigned partner=selection[other];
     const unsigned i=first ? center : partner;
     const unsigned k=first ? partner : center;
+    const bool save=reuse && other>=stripe.end;
+    const int index=blockIdx.x*count+other;
     if constexpr(chord) {
       // In an orthorhombic box the chord on an axis is L sin(pi s)/pi.
       // Its derivative is cos(pi s). At fixed fractional coordinates only
@@ -401,6 +500,7 @@ __global__ void distanceRowsKernel(Data data, const unsigned* selection, int fir
       const double norm=sqrt(squared+epsilon*epsilon);
       const double length=squared/(norm+epsilon);
       const double product=defects[i]*defects[k];
+      double opposite[3];
       sum.sensitivity-=length*defects[partner];
       if(first) {
         sum.value-=product*length;
@@ -408,10 +508,14 @@ __global__ void distanceRowsKernel(Data data, const unsigned* selection, int fir
       for(int axis=0; axis<3; ++axis) {
         const double scaled=product*arc[axis]/norm;
         const double gradient=scaled*cosine[axis];
+        opposite[axis]=-gradient;
         sum.gradient[axis]+=first ? gradient : -gradient;
         if(first) {
           sum.virial[4*axis]+=scaled*arc[axis];
         }
+      }
+      if(save) {
+        stripe.pairs[index]=make_double4(length,opposite[0],opposite[1],opposite[2]);
       }
       continue;
     }
@@ -427,18 +531,26 @@ __global__ void distanceRowsKernel(Data data, const unsigned* selection, int fir
     const double length=sqrt(squared);
     if(!isfinite(length) || length<=DBL_EPSILON) {
       atomicMin(data.invalid,0ULL);
+      if(save) {
+        stripe.pairs[index]=double4{};
+      }
       continue;
     }
     sum.sensitivity-=length*defects[partner];
     const double factor=-defects[i]*defects[k]/length;
+    double opposite[3];
     for(int a=0; a<3; ++a) {
       const double gradient=factor*displacement[a];
+      opposite[a]=gradient;
       sum.gradient[a]+=first ? -gradient : gradient;
       if(first) {
         for(int b=0; b<3; ++b) {
           sum.virial[3*a+b]-=gradient*displacement[b];
         }
       }
+    }
+    if(save) {
+      stripe.pairs[index]=make_double4(length,opposite[0],opposite[1],opposite[2]);
     }
     if(first) {
       sum.value-=length*defects[i]*defects[k];
@@ -479,6 +591,7 @@ protected:
   std::vector<unsigned> uploadedSelection_;
   deviceBuffer<unsigned> distanceSelection_;
   deviceBuffer<DistanceRow> distanceRows_;
+  RowWorkspace rowWorkspace_;
   deviceBuffer<double> derivatives_;
   pinnedBuffer<double> hostGradientAndVirial_;
   deviceBuffer<double> virialPartials_;
@@ -713,9 +826,26 @@ public:
     // The backward pass uploads its own sensitivity before it reads this buffer.
     cudaCheck(cudaMemcpyAsync(sensitivity_.data(),defects.data(),defects.size()*sizeof(double),
                               cudaMemcpyHostToDevice,stream_),"copy defects");
-    distanceRowsKernel<chord><<<selection.size(),neighborThreads,0,stream_>>>(
-      data_,distanceSelection_.data(),firstSize,selection.size(),sensitivity_.data(),distanceRows_.data(),epsilon);
-    cudaCheck(cudaGetLastError(),"distance rows kernel");
+    const int count=selection.size();
+    double4* buffer=firstSize==selection.size() ? rowWorkspace_.acquire(device_,selection.size()) : nullptr;
+    if(buffer) {
+      for(int start=0; start<count; start+=stripeWidth) {
+        const int end=std::min(count,start+stripeWidth);
+        RowStripe stripe{start,end,buffer,buffer+stripeWidth*count};
+        distanceRowsKernel<chord,true><<<end-start,neighborThreads,0,stream_>>>(
+          data_,distanceSelection_.data(),firstSize,count,sensitivity_.data(),distanceRows_.data(),epsilon,stripe);
+        cudaCheck(cudaGetLastError(),"striped distance rows kernel");
+        if(end<count) {
+          const dim3 grid((count-end+denseThreads-1)/denseThreads,neighborThreads);
+          accumulateStripe<<<grid,denseThreads,0,stream_>>>(distanceSelection_.data(),sensitivity_.data(),count,stripe);
+          cudaCheck(cudaGetLastError(),"accumulate distance stripe");
+        }
+      }
+    } else {
+      distanceRowsKernel<chord><<<count,neighborThreads,0,stream_>>>(
+        data_,distanceSelection_.data(),firstSize,count,sensitivity_.data(),distanceRows_.data(),epsilon,RowStripe{});
+      cudaCheck(cudaGetLastError(),"distance rows kernel");
+    }
     cudaCheck(cudaMemcpyAsync(rows.data(),distanceRows_.data(),rows.size()*sizeof(DistanceRow),
                               cudaMemcpyDeviceToHost,stream_),"copy distance rows");
     cudaCheck(cudaMemcpyAsync(hostInvalid_.data(),invalid_.data(),sizeof(unsigned long long),

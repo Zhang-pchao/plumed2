@@ -54,6 +54,18 @@ is reached (see [the page on actions](actions.md)). The derivatives are evaluate
 
 For large PAIR, SPARSE_PAIR and CHORD_PAIR groups, one warp per selected center evaluates its pair contributions to the value, defect
 sensitivities, coordinate derivatives and virial. Small groups use the host pair loop.
+
+For a single group, CUDA can reuse the length and opposite gradient across
+stripes of 384 rows. Each lane accumulates its partners in the same order
+as the direct kernel, including minimum-image ties. This changes neither
+the selected sites nor the distance definition. It trades FP64 arithmetic
+for memory traffic and is enabled for an advertised FP32 to FP64 throughput
+ratio of at least 32 and at least 2048 selected rows. The optional buffer
+stores 416 four-double entries per row, rounded up to chunks of 1024 rows
+and capped at 256 MiB per backend. Larger selections, unavailable workspace,
+two-group sums, fast FP64 devices and HIP use direct rows. The row count
+for SPARSE_PAIR refers to the current active selection, not the full system.
+
 For CHORD_PAIR, extensions without chord support and regularizers outside the
 safe squaring range also use the CPU chord sum. OPES, coordination reductions
 and direct position terms run on the CPU. PLUMED receives the positions
