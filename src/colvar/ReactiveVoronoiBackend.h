@@ -23,6 +23,7 @@
 #define __PLUMED_colvar_ReactiveVoronoiBackend_h
 
 #include "core/RegisterBase.h"
+#include "tools/Vector.h"
 
 #include <memory>
 #include <stdexcept>
@@ -56,6 +57,15 @@ public:
   /// Invalid geometry is reported here (InvalidPair) or by the forward call.
   virtual void finishForward(double* occupancy) = 0;
   virtual void backward(const double* sensitivity, double* derivatives, double* virial) = 0;
+};
+
+/// Optional contraction directly into the action's existing atom gradients.
+/// The nine box components are output, not accumulated. Older plugins keep
+/// their original backward() ABI and return a dense array.
+class ReactiveVoronoiAccumulatingBackend : public ReactiveVoronoiBackend {
+public:
+  virtual void addAtomGradients(const double* sensitivity, std::vector<Vector>& gradients,
+                                double* virial) = 0;
 };
 
 /// Optional exact Entmax15 capability. Epoch topology is host-built; assignment,

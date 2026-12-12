@@ -326,7 +326,7 @@ void SoftVoronoiBase::registerCommonKeywords(Keywords& keys) {
   keys.addFlag("CERTIFICATE_EVENTS",false,"Use observed-displacement expiry events for exact certificates; requires CERTIFIED");
   keys.addFlag("CERTIFICATE_DEVICE",false,"Compute CUDA displacement monitoring on the device; requires CERTIFIED; CPU keeps its native monitor");
   keys.addFlag("CERTIFIED",false,"Use exact saturation certificates for LINEAR ENTMAX15 assignments");
-  keys.add("optional","CERTIFICATE_SKIN","Positive maximum displacement before certificate rebuild, in length units; requires CERTIFIED");
+  keys.add("optional","CERTIFICATE_SKIN","Positive displacement budget for certificate rebuilds, in length units; requires CERTIFIED");
   keys.add("optional","SIGMA","Positive Gaussian width in length units; required for SCORE=GAUSSIAN");
   keys.add("compulsory","REFERENCE",
            "One intended occupancy broadcast to all CENTERS, or one value per CENTER in CENTERS order");
@@ -1901,17 +1901,21 @@ void SoftVoronoiBase::addAssignmentDerivatives(
   }
 
   if(assignment.cuda) {
-    std::vector<double> gradient(3*derivatives.size());
     double boxGradient[9];
     try {
-      assignment.cuda->backward(derivativeByDefect.data(),gradient.data(),boxGradient);
+      if(auto* backend=dynamic_cast<ReactiveVoronoiAccumulatingBackend*>(assignment.cuda.get())) {
+        backend->addAtomGradients(derivativeByDefect.data(),derivatives,boxGradient);
+      } else {
+        std::vector<double> gradient(3*derivatives.size());
+        assignment.cuda->backward(derivativeByDefect.data(),gradient.data(),boxGradient);
+        for(unsigned i=0; i<derivatives.size(); ++i)
+          for(unsigned k=0; k<3; ++k) {
+            derivatives[i][k]+=gradient[3*i+k];
+          }
+      }
     } catch(const std::exception& failure) {
       error(std::string(failure.what())+" step="+std::to_string(getStep()));
     }
-    for(unsigned i=0; i<derivatives.size(); ++i)
-      for(unsigned k=0; k<3; ++k) {
-        derivatives[i][k]+=gradient[3*i+k];
-      }
     for(unsigned i=0; i<3; ++i)
       for(unsigned j=0; j<3; ++j) {
         virial(i,j)+=boxGradient[3*i+j];
@@ -2272,8 +2276,16 @@ Certified mode does not allocate the full center/assigned neighbor list.
 With `CERTIFICATE_RADIUS>0`, a sparse cell index proposes candidates. A
 CPU query is accepted when the current nearest distance plus `2/KAPPA` and a
 floating-point guard is strictly smaller than the radius. The CUDA epoch query
-adds four times the skin to cover all steps before the next rebuild. Failed
-queries scan all centers. After either CUDA search with a positive radius,
+adds four times the skin to cover all steps before the next rebuild. The CPU
+rebuilds when any atom moves farther than the skin. On CUDA, let the largest
+displacements of centers and assigned atoms from the epoch be $d_C$ and
+$d_A$. Any pair distance changes by at most $d_C+d_A$, so a distance gap
+can shrink by at most $2(d_C+d_A)$. If one set exceeds the skin, CUDA can
+still reuse the candidates when the sum plus a numerical guard is strictly
+below twice the skin. The block and individual certificates use the current
+displacement bounds.
+
+Failed queries scan all centers. After either CUDA search with a positive radius,
 only candidates within the certified epoch bound are retained. The radius controls work, not the mathematical CV;
 omitted centers are proven outside Entmax support. Bins are rebuilt from
 current coordinates and periodic duplicate bins are visited only once.
