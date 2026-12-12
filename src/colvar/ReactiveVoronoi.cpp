@@ -2819,10 +2819,12 @@ weighted by abs(q_i), as in arXiv:2610.13265, equations 10-11. A degenerate
 circular mean is rejected, for example when a single equal and opposite pair
 lies half a box length apart along one periodic axis. Without PBC the ordinary neutral dipole is used.
 The derivatives of the common reference cancel by neutrality on a fixed
-minimum-image branch. The regularized norm has zero slope at D=0. This does
-not remove minimum-image branch discontinuities or multipair cancellation;
-validate these limitations before enhanced sampling. Triclinic PBC is not
-supported by this initial dipole implementation.
+minimum-image branch. DIPOLE_EPS smooths the norm at D=0. When a center
+changes its image along axis a, the moment changes by plus or minus q_i L_a.
+Even one fractionally charged center can therefore cause a finite jump.
+Contributions from multiple ion pairs can also cancel. Use periodic DIPOLE
+for diagnostics. For a smooth periodic distance kernel with explicit groups,
+see CHORD_PAIR below. Triclinic PBC is unsupported for DIPOLE.
 
 For example (lengths must use a consistent unit):
 ```plumed
@@ -3312,7 +3314,6 @@ void VoronoiDistance::calculateDipole(const Assignment& assignment) {
   for(unsigned i=0; i<centers_.size(); ++i) {
     displacements[i]=getPosition(i)-origin;
   }
-  Vector reference;
   if(pbc_) {
     const auto box=getPbc().getBox();
     const double weight=std::accumulate(defect.begin(),defect.end(),0.0,
@@ -3326,32 +3327,46 @@ void VoronoiDistance::calculateDipole(const Assignment& assignment) {
           error("REDUCTION=DIPOLE currently requires orthorhombic PBC");
         }
       }
-      if(!std::isfinite(box(axis,axis)) || box(axis,axis)<=0.0) {
+      const double length=box(axis,axis);
+      if(!std::isfinite(length) || length<=0.0) {
         error("REDUCTION=DIPOLE requires positive finite box lengths");
+      }
+      // With no defects the regularized moment and its gradient vanish.
+      if(weight==0.0) {
+        continue;
       }
       double cosine=0.0, sine=0.0;
       for(unsigned i=0; i<centers_.size(); ++i) {
-        const double phase=displacements[i][axis]/box(axis,axis);
-        const double angle=2*pi*(phase-std::nearbyint(phase));
+        const double phase=std::remainder(displacements[i][axis],length)/length;
+        const double angle=2*pi*phase;
         cosine+=std::fabs(defect[i])*std::cos(angle);
         sine+=std::fabs(defect[i])*std::sin(angle);
       }
-      if(weight>0.0 && std::hypot(cosine,sine)<=1e-12*weight) {
+      if(std::hypot(cosine,sine)<=1e-12*weight) {
         error("REDUCTION=DIPOLE circular charge center is degenerate");
       }
-      reference[axis]=box(axis,axis)*std::atan2(sine,cosine)/(2*pi);
+      const double reference=length*std::atan2(sine,cosine)/(2*pi);
+      // Reduce in length units. Rounding a near-half displacement to an
+      // exact tie can shift the moment by a whole charge times the box length.
+      for(auto& displacement: displacements) {
+        const double d=std::remainder(displacement[axis]-reference,length);
+        displacement[axis]=(d==0.5*length ? -d : d);
+      }
     }
   }
   Vector dipole;
   for(unsigned i=0; i<centers_.size(); ++i) {
-    if(pbc_) {
-      displacements[i]=pbcDistance(reference,displacements[i]);
-    }
     dipole+=defect[i]*displacements[i];
   }
-  const double squared=dipole.modulo2();
-  const double norm=std::sqrt(squared+dipoleEpsilon_*dipoleEpsilon_);
-  const Vector direction=(1.0/norm)*dipole;
+  // Scale both the norm and the rationalized difference to avoid squaring
+  // extreme regularizers or subtracting nearly equal lengths.
+  const double magnitude=std::hypot(dipole[0],dipole[1],dipole[2]);
+  const double norm=std::hypot(magnitude,dipoleEpsilon_);
+  const double value=magnitude*(magnitude/norm)/(1.0+dipoleEpsilon_/norm);
+  Vector direction;
+  for(unsigned axis=0; axis<3; ++axis) {
+    direction[axis]=dipole[axis]/norm;
+  }
   std::vector<double> sensitivity(centers_.size());
   std::vector<Vector> derivatives(getNumberOfAtoms());
   Tensor virial;
@@ -3364,7 +3379,7 @@ void VoronoiDistance::calculateDipole(const Assignment& assignment) {
     }
   }
   addAssignmentDerivatives(assignment,sensitivity,derivatives,virial);
-  finalize(squared/(norm+dipoleEpsilon_),derivatives,virial);
+  finalize(value,derivatives,virial);
 }
 
 //+PLUMEDOC COLVAR VORONOI_POSITION

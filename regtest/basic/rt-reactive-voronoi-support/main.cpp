@@ -51,7 +51,11 @@ void near(double a, double b, double tolerance) {
 
 void checkDipoleImages() {
   const std::string pool="KSV CENTERS=1-4 ASSIGNED=5-8 GROUP1=1-4 REFERENCE=0,0,2,2 REDUCTION=DIPOLE";
-  for(const double offset: {-1.e-8,1.e-8}) {
+  // Also probe representable displacements close enough to be rounded
+  // onto the image face by an offset-based fractional reduction.
+  const double close=std::ldexp(1.,-44);
+  const std::array<double,4> offsets{{-1.e-8,-close,close,1.e-8}};
+  for(const double offset: offsets) {
     const double x=15.+offset;
     const std::vector<double> positions{x,7,7, 2.8,7,7, 5,7,7, 7.2,7,7,
                                         x,7.1,7, 2.8,7.1,7, 5,7.1,7, 7.2,7.1,7};
@@ -66,12 +70,28 @@ void checkDipoleImages() {
     }
   }
 
+  // Centers 1 and 5 share one hydrogen. Only center 1 changes image, so
+  // the moment jumps by half a box even with integer reference occupancies.
+  const std::string shared="KSV CENTERS=1-5 ASSIGNED=6-9 GROUP1=1-5 REFERENCE=0,0,2,2,0 REDUCTION=DIPOLE";
+  const double crossing=14.569933725;
+  const std::array<double,2> shifts{{-1.e-5,1.e-5}};
+  for(const double shift: shifts) {
+    const double x=crossing+shift;
+    const Result result=evaluate({x,7,7, 2.8,7,7, 5,7,7, 7.2,7,7, x+2.4,7,7,
+                                  x+1.2,7.1,7, 2.8,7.1,7, 5,7.1,7, 7.2,7.1,7},shared);
+    const double moment=x-(shift<0 ? 18.2 : 28.2);
+    const double norm=std::hypot(moment,1.e-6);
+    near(result.value,norm-1.e-6,1.e-10);
+    near(result.forces[0]+result.forces[12]+result.forces[15],-moment/norm,1.e-10);
+  }
+
   // The |q|-weighted circular reference of two antipodal defects is undefined.
   const std::string pair="KSV CENTERS=1,2 ASSIGNED=3,4 GROUP1=1,2 REFERENCE=0,2 REDUCTION=DIPOLE";
   for(const double offset: {-1.e-6,1.e-6}) {
     const double x=11.+offset;
     const Result result=evaluate({1,2,2, x,2,2, 1,2.1,2, x,2.1,2},pair);
     near(result.value,std::hypot(10.-std::abs(offset),1.e-6)-1.e-6,1.e-10);
+    near(result.forces[3]+result.forces[9],std::copysign(1.,offset),1.e-10);
   }
   try {
     evaluate({1,2,2, 11,2,2, 1,2.1,2, 11,2.1,2},pair);
@@ -84,8 +104,30 @@ void checkDipoleImages() {
   throw std::runtime_error("periodic dipole accepted a degenerate circular reference");
 }
 
+void checkDipoleRegularizer() {
+  const std::vector<double> positions{1,2,2, 5,2,2, 1,2.1,2, 5,2.1,2};
+  const std::string pool="KSV CENTERS=1,2 ASSIGNED=3,4 GROUP1=1,2 REDUCTION=DIPOLE ";
+  const std::array<std::string,2> boundaries{{"","NOPBC "}};
+  for(const auto& boundary: boundaries) {
+    const Result zero=evaluate(positions,pool+boundary+"REFERENCE=1,1 DIPOLE_EPS=1e-200");
+    near(zero.value,0.,0.);
+    for(const double force: zero.forces) {
+      near(force,0.,0.);
+    }
+    for(const double component: zero.virial) {
+      near(component,0.,0.);
+    }
+    // At large epsilon the leading term is |D|^2 / (2 epsilon).
+    const Result large=evaluate(positions,pool+boundary+"REFERENCE=0,2 DIPOLE_EPS=1e200");
+    near(large.value*1.e200,8.,1.e-12);
+    near(large.forces[3]*1.e200,-4.,1.e-12);
+    near(large.virial[0]*1.e200,16.,1.e-12);
+  }
+}
+
 int main() {
   checkDipoleImages();
+  checkDipoleRegularizer();
   const std::string pair=" CENTERS=1-3 ASSIGNED=4,5 REFERENCE=1,0,0 GROUP1=1 GROUP2=3 ";
   for(const std::string options: {"KSV","ASSIGNMENT=ENTMAX15"}) {
     for(const double offset: {-1.e-9,1.e-9,1.e-7}) {
