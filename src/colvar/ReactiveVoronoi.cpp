@@ -309,6 +309,15 @@ protected:
                                 std::vector<Vector>&, Tensor&);
   void finishSetup(const std::string&);
   void finalize(double, std::vector<Vector>&, Tensor&);
+  bool needsReductionDerivatives() const {
+    return !doNotCalculateDerivatives() || isOptionOn("GRADIENTS") || checkNumericalDerivatives();
+  }
+  void setCheckedValue(double value) {
+    if(!std::isfinite(value)) {
+      error("reactive Voronoi value is non-finite");
+    }
+    setValue(value);
+  }
   bool ownsDirectDerivatives() const;
 
 public:
@@ -2046,9 +2055,6 @@ void SoftVoronoiBase::finalize(const double value,
     comm.Sum(virial);
   }
 
-  if(!std::isfinite(value)) {
-    error("reactive Voronoi value is non-finite");
-  }
   if(getPntrToValue()->getNumberOfDerivatives()!=3*derivatives.size()+9) {
     error("internal derivative storage does not match the requested atom count");
   }
@@ -2068,7 +2074,7 @@ void SoftVoronoiBase::finalize(const double value,
     }
   }
   setBoxDerivatives(virial);
-  setValue(value);
+  setCheckedValue(value);
 }
 
 //+PLUMEDOC COLVAR VORONOI_COORDINATION
@@ -2592,28 +2598,37 @@ VoronoiCoordination::VoronoiCoordination(const ActionOptions& ao):
 
 void VoronoiCoordination::calculate() {
   const Assignment& assignment=calculateAssignment();
-  const std::vector<double> defect=defects(assignment);
-  std::vector<double> derivativeByDefect(centers_.size(),0.0);
+  const bool derive=needsReductionDerivatives();
+  std::vector<double> derivativeByDefect(derive ? centers_.size() : 0,0.0);
   double value=0.0;
   for(unsigned s=0; s<selected_.size(); ++s) {
     const unsigned i=selected_[s];
     const double coefficient=coefficients_[s];
+    const double q=assignment.occupancy[i]-reference_[i];
     const bool included=
       sign_=="ALL" ||
-      (sign_=="POSITIVE" && defect[i]>0.0) ||
-      (sign_=="NEGATIVE" && defect[i]<0.0);
+      (sign_=="POSITIVE" && q>0.0) ||
+      (sign_=="NEGATIVE" && q<0.0);
     if(!included) {
       continue;
     }
     if(power_==2) {
-      value+=coefficient*defect[i]*defect[i];
-      derivativeByDefect[i]+=2.0*coefficient*defect[i];
+      value+=coefficient*q*q;
+      if(derive) {
+        derivativeByDefect[i]+=2.0*coefficient*q;
+      }
     } else {
-      value+=coefficient*defect[i];
-      derivativeByDefect[i]+=coefficient;
+      value+=coefficient*q;
+      if(derive) {
+        derivativeByDefect[i]+=coefficient;
+      }
     }
   }
 
+  if(!derive) {
+    setCheckedValue(value);
+    return;
+  }
   std::vector<Vector> derivatives(getNumberOfAtoms());
   Tensor virial;
   addAssignmentDerivatives(assignment,derivativeByDefect,
@@ -2843,21 +2858,24 @@ VoronoiRole::VoronoiRole(const ActionOptions& ao):
 
 void VoronoiRole::calculate() {
   const Assignment& assignment=calculateAssignment();
-  const auto defect=defects(assignment);
-  std::vector<double> byDefect(centers_.size(),0.0);
-  std::vector<Vector> derivatives(getNumberOfAtoms());
+  const bool derive=needsReductionDerivatives();
+  const bool direct=derive && ownsDirectDerivatives();
+  std::vector<double> byDefect(derive && power_!=0 ? centers_.size() : 0,0.0);
+  std::vector<Vector> derivatives(derive ? getNumberOfAtoms() : 0);
   Tensor virial;
   double value=0.0;
   std::vector<double> factors(anchors_.size()), slopes(anchors_.size());
   std::vector<Vector> displacements(anchors_.size());
+  for(const unsigned j: anchors_) {
+    if(!finiteVector(getPosition(j))) {
+      error("VORONOI_ROLE encountered a non-finite anchor coordinate");
+    }
+  }
   for(unsigned s=0; s<selected_.size(); ++s) {
     const unsigned i=selected_[s];
     double membership=1.0;
     for(unsigned a=0; a<anchors_.size(); ++a) {
       const unsigned j=anchors_[a];
-      if(!finiteVector(getPosition(j))) {
-        error("VORONOI_ROLE encountered a non-finite anchor coordinate");
-      }
       displacements[a]=pbc_ ? pbcDistance(getPosition(i),getPosition(j)) :
                        delta(getPosition(i),getPosition(j));
       const double contact=switching_.calculateSqr(displacements[a].modulo2(),slopes[a]);
@@ -2867,14 +2885,14 @@ void VoronoiRole::calculate() {
       }
       membership*=factors[a];
     }
-    const double q=defect[i];
+    const double q=assignment.occupancy[i]-reference_[i];
     const double reduction=power_==0 ? 1.0 : (power_==1 ? q : q*q);
     const double coefficient=coefficients_[s];
     value+=coefficient*membership*reduction;
-    if(power_!=0) {
+    if(derive && power_!=0) {
       byDefect[i]+=coefficient*membership*(power_==1 ? 1.0 : 2.0*q);
     }
-    if(ownsDirectDerivatives()) {
+    if(direct) {
       for(unsigned a=0; a<anchors_.size(); ++a) {
         double rest=coefficient*reduction;
         for(unsigned b=0; b<anchors_.size(); ++b) {
@@ -2888,6 +2906,10 @@ void VoronoiRole::calculate() {
         virial-=Tensor(gradient,displacements[a]);
       }
     }
+  }
+  if(!derive) {
+    setCheckedValue(value);
+    return;
   }
   if(power_!=0) {
     // Contract in place on the assignment pool, including any anchors in
