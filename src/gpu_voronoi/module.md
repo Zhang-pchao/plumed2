@@ -115,18 +115,19 @@ sharing at least one assigned atom with another center. The same support map
 is reused across requests until the next assignment. A weight rounded to one
 does not exclude another positive weight.
 
-The host maintains epoch cell lists and monitors displacement each evaluation.
-For an epoch radius R and maximum per-atom displacement s, a local list is used
-only if r_min + 2/kappa + 4s + guard < R. Otherwise the epoch search scans all
-centers to obtain the nearest distance. For R > 0, either search retains only
-centers within r_min + 2/kappa + 4s + guard of the assigned atom at the epoch
-origin. Each distance can move by at most 2s before the next rebuild.
-Lists are sorted by center index; reverse incidence is sorted by assigned index.
-Storage is proportional to the candidate incidence, which can become quadratic
-on full fallback. Box changes or displacement beyond the skin rebuild the epoch.
-Block membership is fixed within an epoch, so crossing a block boundary is safe.
-No future-time event queue, fixed reaction region, weight tolerance, or
-approximate force caching is used.
+The host builds a new candidate list at the start of each epoch. The radius
+R is a search hint. A center farther than R plus a rounding guard from the
+entire query cell can be skipped during this search. A local list is accepted
+only if r_min + 2/kappa + 4s + guard < R, where s is the skin. Otherwise all
+centers are scanned. For R > 0 both paths retain centers up to that same
+bound, ordered by center index. Full fallback can require quadratic storage.
+
+The maximum displacements of centers and assigned atoms are monitored each
+step. Their sum bounds the change in any distance. When one maximum exceeds
+s, reuse requires the guarded sum to stay below 2s, so a distance gap can
+shrink by at most 4s. Changing the periodic box also forces a rebuild.
+Block membership stays fixed within each epoch. With CERTIFICATE_EVENTS
+the host tracks block expiry and only uploads the active column indices.
 
 Within an epoch, singleton reuse requires a positive distance-gap margin greater
 than twice the sum of center and assigned displacement bounds, with a rounding
@@ -183,8 +184,8 @@ Atom groups, reference occupancies, coordination power/coefficients and OPES
 parameters remain chemical-model inputs and must be supplied explicitly.
 Without `KSV`, existing Softmax/CPU/pair defaults are unchanged.
 
-Choose the assignment on the Voronoi actions first. It sets the occupancies
-and defects used by all three actions. Then choose a reduction on
+Choose the assignment on the Voronoi actions first. Compatible actions share
+occupancies. Each action uses its own `REFERENCE` for defects. Choose a reduction on
 `VORONOI_DISTANCE` to specify which function of those defects to measure.
 
 | Distance reduction | Assignment | Geometry and purpose |

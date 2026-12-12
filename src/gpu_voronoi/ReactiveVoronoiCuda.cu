@@ -40,6 +40,7 @@
 #include <cfloat>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 #include <array>
 #include <map>
@@ -1156,10 +1157,10 @@ __global__ void entmaxColumns(EntmaxData d) {
   const int begin=data.offsets[a], end=data.offsets[a+1];
   d.supportCount[a]=0;
   const double motion=d.maxCenterMovement+d.movement[data.numCenters+a];
-  const int block=d.columnBlock[a];
+  const int block=d.events ? -1 : d.columnBlock[a];
   // Expiry of the conservative global event budget can still pass the
   // tighter current per-column certificate, as in the CPU fallback.
-  if((!d.events && block>=0 && d.blockAccepted[block]) ||
+  if((block>=0 && d.blockAccepted[block]) ||
       (d.margin[a]>2*motion+d.guard && d.separation[a]>motion+d.guard+DBL_EPSILON)) {
     d.weights[d.ownerEntry[a]]=1;
     return;
@@ -1368,7 +1369,7 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
     return std::sqrt(r2);
   }
 
-  void rebuild(const double* x, double skin, double radius, double blockLength, double guard) {
+  void rebuild(const double* x, double skin, double radius, double blockLength, double guard, double scale) {
     HostWallTimer timer(epochSeconds_);
     const int nc=numCenters_,na=numAssigned_;
     const bool local=radius>0;
@@ -1398,6 +1399,26 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
       }
       return c;
     };
+    // A center outside the radius of the entire query cell cannot affect
+    // any local certificate. On a periodic axis the nearest image of the
+    // cell midpoint minimizes the distance to the interval. Keep ties and
+    // borderline cases. Failed certificates still inspect every center.
+    // Preserve diagnostics for overflowing distances or scores, including
+    // centers the broad phase could otherwise skip. Four times the monitored
+    // coordinate scale bounds every separation (2*sqrt(3) in 3D).
+    const bool screen=scale<std::sqrt(DBL_MAX)/4 && data_.kappa<DBL_MAX/(4*scale);
+    const auto outside=[&](int center,const Cell& home) {
+      double lower2=0;
+      for(int k=0; k<3; ++k) {
+        double dx=x[3*center+k]-(home[k]+0.5)*widths[k];
+        if(data_.pbc) {
+          dx-=std::round(dx*data_.inverseBox[k])*data_.box[k];
+        }
+        const double gap=std::max(0.,std::abs(dx)-0.5*widths[k]);
+        lower2+=gap*gap;
+      }
+      return std::isfinite(lower2) && lower2>(radius+guard)*(radius+guard);
+    };
     std::unordered_map<Cell,std::vector<int>,Hash> cells;
     if(local) {
       cells.reserve(nc);
@@ -1409,7 +1430,7 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
     // Cache only this epoch's topology, never current distances or weights.
     std::unordered_map<Cell,std::vector<int>,Hash> neighborhoods;
     neighborhoods.reserve(std::min(nc,na));
-    std::vector<int> offsets(na+1),centers,owners(na),byColumn(na,-1);
+    std::vector<int> offsets(na+1),centers,owners(na),byColumn(useEvents_ ? 0 : na,-1);
     std::vector<double> margins(na),separations(na);
     // Batches bound concurrent column storage even when the radius certificate
     // falls back to all centers. Only independent per-column geometry runs in parallel.
@@ -1440,23 +1461,29 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
             if(cached!=neighborhoods.end()) {
               candidates=cached->second;
             } else {
-              std::vector<Cell> visited;
-              for(int i=-1; i<=1; ++i) {
-                for(int j=-1; j<=1; ++j) {
-                  for(int k=-1; k<=1; ++k) {
-                    Cell cell{{home[0]+i,home[1]+j,home[2]+k}};
-                    if(data_.pbc) {
-                      for(int axis=0; axis<3; ++axis) {
-                        cell[axis]=(cell[axis]+counts[axis])%counts[axis];
-                      }
-                    }
-                    if(std::find(visited.begin(),visited.end(),cell)!=visited.end()) {
-                      continue;
-                    }
-                    visited.push_back(cell);
+              // Enumerate each adjacent cell once, even with one or two cells
+              // along a periodic axis. Only the final sorted atom order matters.
+              Cell last{{1,1,1}};
+              if(data_.pbc) {
+                for(int k=0; k<3; ++k) {
+                  last[k]=std::min(1LL,counts[k]-2);
+                }
+              }
+              const auto adjacent=[&](int axis,int offset) {
+                const auto h=home[axis]+offset;
+                return data_.pbc ? (h+counts[axis])%counts[axis] : h;
+              };
+              for(int i=-1; i<=last[0]; ++i) {
+                for(int j=-1; j<=last[1]; ++j) {
+                  for(int k=-1; k<=last[2]; ++k) {
+                    Cell cell{{adjacent(0,i),adjacent(1,j),adjacent(2,k)}};
                     const auto found=cells.find(cell);
                     if(found!=cells.end()) {
-                      candidates.insert(candidates.end(),found->second.begin(),found->second.end());
+                      for(int c:found->second) {
+                        if(!screen || !outside(c,home)) {
+                          candidates.push_back(c);
+                        }
+                      }
                     }
                   }
                 }
@@ -1563,7 +1590,7 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
     for(size_t p=0; p<centers.size(); ++p) {
       entries[cursor[centers[p]]++]=p;
     }
-    std::map<std::array<double,3>,std::vector<int>> bins;
+    std::map<std::array<double,3>,std::vector<unsigned>> bins;
     if(blockLength>0) {
       for(int a=0; a<na; ++a) {
         std::array<double,3> cell;
@@ -1582,7 +1609,16 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
     }
     std::vector<int> bo{0},bc;
     std::vector<double> bm,bs;
-    for(const auto& item:bins) {
+    // Events use host groups only. Device block tests are mutually exclusive.
+    std::vector<std::vector<unsigned>> groups;
+    if(useEvents_) {
+      groups.reserve(bins.size());
+    }
+    for(auto& item:bins) {
+      if(useEvents_) {
+        groups.push_back(std::move(item.second));
+        continue;
+      }
       double m=INFINITY,s=INFINITY;
       for(const int a:item.second) {
         byColumn[a]=bm.size();
@@ -1595,46 +1631,43 @@ class ReactiveVoronoiEntmaxCuda final : public ReactiveVoronoiCuda,
       bs.push_back(s);
     }
     if(useEvents_) {
-      std::vector<std::vector<unsigned>> groups;
-      for(const auto& item:bins) {
-        groups.emplace_back(item.second.begin(),item.second.end());
-      }
       events_.reset(margins,separations,groups,guard);
     }
     // One pinned transfer for all epoch topology, rather than a series of
     // small pageable transfers. The offsets preserve alignment for int/double.
-    std::vector<char> bytes;
-    unsigned field=0;
-    const auto pack=[&](const auto& values) {
-      using T=typename std::decay_t<decltype(values)>::value_type;
-      const size_t offset=(bytes.size()+7)/8*8;
-      topologyOffsets_[field++]=offset;
-      bytes.resize(offset+std::max<size_t>(1,values.size())*sizeof(T));
-      if(!values.empty()) {
-        std::memcpy(bytes.data()+offset,values.data(),values.size()*sizeof(T));
-      }
+    struct Field {
+      const void* data;
+      size_t bytes;
     };
-    pack(offsets);
-    pack(centers);
-    pack(centerOffsets);
-    pack(entries);
-    pack(owners);
-    pack(margins);
-    pack(separations);
-    pack(byColumn);
-    pack(bo);
-    pack(bc);
-    pack(bm);
-    pack(bs);
+    const auto field=[](const auto& values) {
+      return Field{values.data(),values.size()*sizeof(values[0])};
+    };
+    const std::array<Field,12> fields{{
+        field(offsets),field(centers),field(centerOffsets),field(entries),
+        field(owners),field(margins),field(separations),field(byColumn),
+        field(bo),field(bc),field(bm),field(bs)
+      }};
+    size_t bytes=0;
+    for(size_t i=0; i<fields.size(); ++i) {
+      topologyOffsets_[i]=bytes;
+      bytes+=std::max<size_t>(1,(fields[i].bytes+7)/8)*8;
+    }
     // A cancelled launch may still read the pinned epoch staging buffer.
     cudaCheck(cudaStreamSynchronize(stream_),"retire previous Entmax epoch");
-    topology_.resize(bytes.size());
-    hostTopology_.resize(bytes.size());
-    std::copy(bytes.begin(),bytes.end(),hostTopology_.begin());
-    cudaCheck(cudaMemcpyAsync(topology_.data(),hostTopology_.data(),bytes.size(),
+    topology_.resize(bytes);
+    hostTopology_.resize(bytes);
+    for(size_t i=0; i<fields.size(); ++i) {
+      const size_t end=i+1<fields.size() ? topologyOffsets_[i+1] : bytes;
+      char* dest=hostTopology_.data()+topologyOffsets_[i];
+      if(fields[i].bytes) {
+        std::memcpy(dest,fields[i].data,fields[i].bytes);
+      }
+      std::memset(dest+fields[i].bytes,0,end-topologyOffsets_[i]-fields[i].bytes);
+    }
+    cudaCheck(cudaMemcpyAsync(topology_.data(),hostTopology_.data(),bytes,
                               cudaMemcpyHostToDevice,stream_),"upload packed Entmax topology");
-    blocks_=bm.size();
-    blockAccepted_.resize(std::max(1,blocks_));
+    blocks_=bins.size();
+    blockAccepted_.resize(std::max<size_t>(1,bm.size()));
     pairs_=centers.size();
     weights_.resize(pairs_);
     scores_.resize(pairs_);
@@ -1767,7 +1800,7 @@ public:
     reset=reset || numericalGuard>referenceGuard_;
     if(reset) {
       referenceGuard_=256*DBL_EPSILON*std::max(scale,skin);
-      rebuild(x,skin,radius,blockLength,referenceGuard_);
+      rebuild(x,skin,radius,blockLength,referenceGuard_,scale);
       if(deviceMonitor) {
         cudaCheck(cudaMemcpyAsync(deviceReference_.data(),positions_.data(),3*atoms*sizeof(double),cudaMemcpyDeviceToDevice,stream_),"Entmax reference positions");
         cudaCheck(cudaMemsetAsync(movement_.data(),0,atoms*sizeof(double),stream_),"reset Entmax device movement");

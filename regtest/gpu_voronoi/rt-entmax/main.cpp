@@ -216,6 +216,31 @@ int main() {
       compare(full,certified);
     }
   }
+  // A 1 x 2 x 3 cell grid aliases both faces of two axes. Move a
+  // competing center across the periodic seam and change the box while
+  // keeping the assignment on the same MD step.
+  for(const bool events: {
+        false,true
+      }) {
+    const std::string options=" KAPPA=3 ASSIGNMENT=ENTMAX15";
+    System full(options,true,false,id++,false,"",false);
+    System certified(options+" CERTIFIED CERTIFICATE_SKIN=0.08 CERTIFICATE_RADIUS=3"
+                     " CERTIFICATE_BLOCK_LENGTH=2"+(events ? " CERTIFICATE_EVENTS" : ""),true,false,id++);
+    full.box[0]=5.5;
+    full.box[4]=7.5;
+    full.x[2]=full.x[14]=0.1;
+    for(double z: {
+          -0.1,10.9,9.01,9.0,8.99,-0.1
+          }) {
+      full.x[5]=z;
+      full.box[8]=z==9.0 ? 10.5 : 11.;
+      certified.box=full.box;
+      certified.x=full.x;
+      full.evaluate();
+      certified.evaluate();
+      compare(full,certified);
+    }
+  }
   for(const bool nopbc: {
         false,true
       }) {
