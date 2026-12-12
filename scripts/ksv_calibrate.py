@@ -15,6 +15,7 @@ import statistics
 OPTIONS = {"BACKEND", "CERTIFICATE_SKIN", "CERTIFICATE_RADIUS",
            "CERTIFICATE_BLOCK_LENGTH"}
 ENVIRONMENT = {"PLUMED_NUM_THREADS", "OMP_WAIT_POLICY"}
+ACTION = re.compile(r"^\s*(?:[^\s:]+:\s*)?VORONOI_(?:COORDINATION|DISTANCE|POSITION)(?:\s|$)")
 
 
 def positive(value):
@@ -36,6 +37,17 @@ def validate_options(options, environment):
         raise ValueError("PLUMED_NUM_THREADS must be a positive integer")
     if environment.get("OMP_WAIT_POLICY", "PASSIVE") not in ("ACTIVE", "PASSIVE"):
         raise ValueError("OMP_WAIT_POLICY must be ACTIVE or PASSIVE")
+
+
+def paired_times(trials, samples):
+    ids = [trial["pair"] for trial in trials]
+    if len(ids) < 3 or len(set(ids)) != len(ids):
+        raise ValueError("At least three distinct paired trials are required")
+    if samples is not None and set(ids) != samples:
+        raise ValueError("Trial identifiers do not match the paired measurements")
+    if not all(positive(trial["ms_per_step"]) for trial in trials):
+        raise ValueError("Timings must be finite and positive")
+    return {trial["pair"]: trial["ms_per_step"] for trial in trials}
 
 
 def choose(document):
@@ -68,20 +80,11 @@ def choose(document):
             raise ValueError("Missing or non-finite qualification errors")
         if errors[0] > 1e-8 or errors[1] > 1e-7:
             continue
-        trials = candidate["trials"]
-        ids = [x["pair"] for x in trials]
-        if len(ids) < 3 or len(set(ids)) != len(ids):
-            raise ValueError("At least three distinct paired trials are required")
+        by_pair = paired_times(candidate["trials"], samples)
         if samples is None:
-            samples = set(ids)
-        if set(ids) != samples:
-            raise ValueError("Candidates must use the same paired trial identifiers")
-        times = [x["ms_per_step"] for x in trials]
-        if not all(positive(x) for x in times):
-            raise ValueError("Timings must be finite and positive")
-        rows[name] = dict(candidate=candidate,
-                          median=statistics.median(times),
-                          by_pair={x["pair"]: x["ms_per_step"] for x in trials})
+            samples = set(by_pair)
+        rows[name] = dict(candidate=candidate, by_pair=by_pair,
+                          median=statistics.median(by_pair.values()))
     baseline = document["baseline"]
     if baseline not in rows:
         raise ValueError("The baseline must pass numerical qualification")
@@ -98,13 +101,28 @@ def choose(document):
             eligible.append(name)
     selected = min(eligible, key=lambda name: (rows[name]["median"], name)) if eligible else baseline
     promote = selected != baseline
-    return dict(selected=selected, fastest_observed=fastest,
-                paired_baseline_over_fastest=ratios,
-                paired_baseline_over_selected=[ref["by_pair"][i] / rows[selected]["by_pair"][i]
-                                              for i in sorted(samples)],
-                reason="consistent_paired_gain" if promote else "retain_within_noise",
-                candidate=rows[selected]["candidate"],
-                medians_ms_per_step={name: row["median"] for name, row in rows.items()})
+    result = dict(
+        selected=selected, fastest_observed=fastest,
+        paired_baseline_over_fastest=ratios,
+        paired_baseline_over_selected=[ref["by_pair"][i] / rows[selected]["by_pair"][i]
+                                       for i in sorted(samples)],
+        reason="consistent_paired_gain" if promote else "retain_within_noise",
+        candidate=rows[selected]["candidate"],
+        medians_ms_per_step={name: row["median"] for name, row in rows.items()})
+    # The engine-only run cannot win a CV calibration. Compare within
+    # each pair before aggregating, since device speeds can vary by run.
+    if "engine_control" in document:
+        control = document["engine_control"]
+        if control.get("identity") != identity:
+            raise ValueError("Engine control and trials must share a measurement identity")
+        engine = paired_times(control["trials"], samples)
+        result["engine_control"] = {}
+        for name, row in rows.items():
+            timings = row["by_pair"]
+            result["engine_control"][name] = dict(
+                median_time_ratio=statistics.median(timings[i] / engine[i] for i in samples),
+                median_extra_ms_per_step=statistics.median(timings[i] - engine[i] for i in samples))
+    return result
 
 
 def render(text, options):
@@ -112,8 +130,8 @@ def render(text, options):
     output, count = [], 0
     for line in text.splitlines():
         body, marker, comment = line.partition("#")
-        if re.search(r"\bVORONOI_(?:COORDINATION|DISTANCE|POSITION)\b", body):
-            if "..." in body or not re.search(r"\bKSV\b", body):
+        if ACTION.match(body):
+            if "..." in body or "KSV" not in body.split():
                 raise ValueError("Use complete single-line KSV actions for calibration")
             for key in OPTIONS:
                 body = re.sub(r"(?<!\S)" + key + r"=\S+", "", body)

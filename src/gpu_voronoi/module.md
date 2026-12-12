@@ -288,6 +288,22 @@ Only a gain in every pair and at least 5% median improvement changes the
 baseline. This is a conservative finite screen, not a statistical proof of an
 optimum. Single-line KSV actions are required for unambiguous input rewriting.
 
+To measure overhead, optionally add an `engine_control` object with the same
+`identity` and paired `trials`. Run the MD engine without PLUMED using the
+same device, model, starting state, integration and output schedule in each
+pair. The identity describes the experiment, including the original biased
+input hash. The control is never a selectable candidate. For each qualified
+configuration, `selection.json` reports the median of the paired step-time
+ratios and the median extra milliseconds per step relative to the control.
+These include changes in the MD engine and do not isolate transfer time.
+
+Changing `PLUMED_NUM_THREADS` can change the order of reductions in the bias.
+For a single-rank comparison with [OPES_METAD](OPES_METAD.md), put `SERIAL`
+on the OPES action in both inputs to keep its loop order fixed while varying
+the threads available to the CV. Check the per-step bias, deposited kernels
+and forces as well as the coordinates. Repeat the timing with a representative
+kernel history before choosing this setting for a long run.
+
 Keep kappa, score, assignment, groups, distance reduction, OPES settings, model,
 initial state, and timestep fixed throughout execution calibration. Increasing
 kappa changes the chemical CV and can create zero-gradient plateaus; it must
