@@ -1,0 +1,7 @@
+type=make
+plumed_link=runtime
+plumed_modules="gpu_voronoi gpu_cuda_hip"
+PLUMED_ALLOW_SKIP_ON_CI=yes
+plumed_needs_device=cuda
+extra_files="../../basic/rt-reactive-voronoi-support/main.cpp"
+export PLUMED_TEST_VORONOI_CUDA=yes

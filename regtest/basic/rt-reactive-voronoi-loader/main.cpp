@@ -143,11 +143,13 @@ void launched() {
     System system("launched");
     system.read("LOAD FILE="+backend);
     system.read("a"+voronoi+" NO_SHARE");
-    system.read("s"+voronoi);
+    system.read("s"+voronoi+" COEFFICIENTS=-1");
+    system.read("r: VORONOI_ROLE CENTERS=1 ASSIGNED=2 REFERENCE=0 KAPPA=5 BACKEND=CUDA "
+                "ANCHORS=2 COEFFICIENTS=-1 SWITCH={RATIONAL R_0=0.5 NN=6 MM=12}");
     system.read("WRAPAROUND ATOMS=2 AROUND=1");
     system.read("c"+voronoi+" NO_SHARE");
     system.declare(" BACKEND=CUDA");
-    system.read("PRINT ARG=a,s,c FILE=launched.colvar");
+    system.read("PRINT ARG=a,s,c,r FILE=launched.colvar FMT=%23.16e");
     system.evaluate(0);
     system.positions[3]=0.6;
     system.evaluate(1);
@@ -163,9 +165,11 @@ void launched() {
     if(line.empty() || line[0]=='#') {
       continue;
     }
-    double time,a,s,c;
-    std::istringstream(line)>>time>>a>>s>>c;
-    check(a==1.0 && s==1.0 && c==1.0,"launched: wrong values "+line);
+    double time,a,s,c,r;
+    const double expected=-1.0/(1.0+std::pow(rows==0 ? 1.0 : 1.2,6));
+    check((std::istringstream(line)>>time>>a>>s>>c>>r) &&
+          a==1.0 && s==-1.0 && c==1.0 && std::abs(r-expected)<1e-12,
+          "launched: wrong values "+line);
     ++rows;
   }
   check(rows==2,"launched: wrong number of steps");

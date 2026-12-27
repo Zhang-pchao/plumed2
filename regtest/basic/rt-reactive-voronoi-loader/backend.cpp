@@ -53,7 +53,11 @@ public:
     occupancy[0]=1.0;
   }
 
-  void backward(const double*, double* gradient, double* virial) override {
+  void backward(const double* sensitivity, double* gradient, double* virial) override {
+    // Only the print-only actions in launched() have negative coefficients.
+    if(sensitivity[0]<0.0) {
+      throw std::runtime_error("unexpected backward pass for an observation");
+    }
     std::fill_n(gradient,6,0.0);
     std::fill_n(virial,9,0.0);
   }
