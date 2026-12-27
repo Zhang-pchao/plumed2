@@ -239,6 +239,14 @@ EffectiveEnergyDrift::EffectiveEnergyDrift(const ActionOptions&ao):
     }
   }
   plumed_assert( posx && posy && posz );
+  // This pilot samples the atomic bias forces and cell at every MD step,
+  // including steps at which all bias actions are inactive (MTS). Declaring
+  // the input dependencies refreshes the cell and clears their force buffers;
+  // it does not activate the CVs or the bias actions.
+  addDependency(posx);
+  addDependency(posy);
+  addDependency(posz);
+  addDependency(pbc_action);
   //resize the received buffers
   indexR.resize((posx->copyOutput(0))->getShape()[0]);
   dataR.resize((posx->copyOutput(0))->getShape()[0]*6);

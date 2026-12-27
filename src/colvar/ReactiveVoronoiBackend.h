@@ -23,6 +23,7 @@
 #define __PLUMED_colvar_ReactiveVoronoiBackend_h
 
 #include "core/RegisterBase.h"
+#include "tools/Vector.h"
 
 #include <memory>
 #include <stdexcept>
@@ -58,6 +59,31 @@ public:
   virtual void backward(const double* sensitivity, double* derivatives, double* virial) = 0;
 };
 
+/// Optional contraction directly into the action's existing atom gradients.
+/// The nine box components are output, not accumulated. Older plugins keep
+/// their original backward() ABI and return a dense array.
+class ReactiveVoronoiAccumulatingBackend : public ReactiveVoronoiBackend {
+public:
+  virtual void addAtomGradients(const double* sensitivity, std::vector<Vector>& gradients,
+                                double* virial) = 0;
+};
+
+/// Optional exact Entmax15 capability. Epoch topology is host-built; assignment,
+/// support and contracted derivatives run on the device.
+class ReactiveVoronoiEntmaxBackend {
+public:
+  virtual ~ReactiveVoronoiEntmaxBackend() = default;
+  virtual void forwardEntmax(const double*, const Pbc&, bool, double,
+                             double skin, double radius, double blockLength, bool events, bool deviceMonitor) = 0;
+  virtual void activeCenters(std::vector<unsigned>&) const = 0;
+  virtual std::string statistics() const = 0;
+};
+
+/// activeCenters() includes every member of every non-singleton support,
+/// including a dominant positive weight that rounded to one in FP64.
+/// A separate type allows older Entmax extensions to use the full pair fallback.
+class ReactiveVoronoiExactSupportBackend : public ReactiveVoronoiEntmaxBackend {};
+
 /// Optional capability of an assignment backend. The two selections are stored
 /// consecutively; firstSize == selection.size() requests unique within-group pairs.
 class ReactiveVoronoiDistanceBackend {
@@ -68,6 +94,14 @@ public:
   virtual ~ReactiveVoronoiDistanceBackend() = default;
   virtual void distanceRows(const std::vector<unsigned>& selection, unsigned firstSize,
                             const std::vector<double>& defects, std::vector<Row>& rows) = 0;
+};
+
+/// An optional extension. Older distance backends retain their existing
+/// vtable and use the host chord sum with their own assignment derivatives.
+class ReactiveVoronoiChordBackend : public ReactiveVoronoiDistanceBackend {
+public:
+  virtual void chordRows(const std::vector<unsigned>& selection, unsigned firstSize,
+                         const std::vector<double>& defects, double epsilon, std::vector<Row>& rows) = 0;
 };
 
 using ReactiveVoronoiBackendFactory = std::unique_ptr<ReactiveVoronoiBackend>(*)(int centers,
