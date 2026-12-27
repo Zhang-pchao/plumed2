@@ -23,6 +23,8 @@
 #define __PLUMED_colvar_ReactiveVoronoiBackend_h
 
 #include "core/RegisterBase.h"
+#include "tools/Vector.h"
+#include "tools/Tensor.h"
 
 #include <memory>
 #include <stdexcept>
@@ -32,6 +34,22 @@
 namespace PLMD {
 class Pbc;
 namespace colvar {
+
+/// The fast kernels store just three lengths. Even small tilt terms must
+/// not be discarded. Generic host distances use PLUMED's Pbc instead.
+inline bool voronoiDiagonalBox(const Tensor& box) {
+  for(unsigned i=0; i<3; ++i) {
+    if(!(box(i,i)>0.0)) {
+      return false;
+    }
+    for(unsigned j=0; j<3; ++j) {
+      if(i!=j && box(i,j)!=0.0) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 
 /// Optional backend for the soft assignment and its contracted derivatives.
 class ReactiveVoronoiBackend {
@@ -58,6 +76,42 @@ public:
   virtual void backward(const double* sensitivity, double* derivatives, double* virial) = 0;
 };
 
+/// Optional contraction directly into the action's existing atom gradients.
+/// The nine box components are output, not accumulated. Older plugins keep
+/// their original backward() ABI and return a dense array.
+class ReactiveVoronoiAccumulatingBackend : public ReactiveVoronoiBackend {
+public:
+  virtual void addAtomGradients(const double* sensitivity, std::vector<Vector>& gradients,
+                                double* virial) = 0;
+};
+
+/// Optional independent rows of the same assignment Jacobian. Each input row
+/// contains numCenters sensitivities. The output holds all Cartesian rows
+/// (centers then assigned atoms), followed by nine virial entries per row.
+/// A separate capability preserves the ABI of single-row plugins.
+class ReactiveVoronoiBatchBackend {
+public:
+  virtual ~ReactiveVoronoiBatchBackend() = default;
+  virtual unsigned batchCapacity() = 0;
+  virtual void backwardBatch(unsigned rows, const double* sensitivities, double* output) = 0;
+};
+
+/// Optional exact Entmax15 capability. Epoch topology is host-built; assignment,
+/// support and contracted derivatives run on the device.
+class ReactiveVoronoiEntmaxBackend {
+public:
+  virtual ~ReactiveVoronoiEntmaxBackend() = default;
+  virtual void forwardEntmax(const double*, const Pbc&, bool, double,
+                             double skin, double radius, double blockLength, bool events, bool deviceMonitor) = 0;
+  virtual void activeCenters(std::vector<unsigned>&) const = 0;
+  virtual std::string statistics() const = 0;
+};
+
+/// activeCenters() includes every member of every non-singleton support,
+/// including a dominant positive weight that rounded to one in FP64.
+/// A separate type allows older Entmax extensions to use the full pair fallback.
+class ReactiveVoronoiExactSupportBackend : public ReactiveVoronoiEntmaxBackend {};
+
 /// Optional capability of an assignment backend. The two selections are stored
 /// consecutively; firstSize == selection.size() requests unique within-group pairs.
 class ReactiveVoronoiDistanceBackend {
@@ -68,6 +122,23 @@ public:
   virtual ~ReactiveVoronoiDistanceBackend() = default;
   virtual void distanceRows(const std::vector<unsigned>& selection, unsigned firstSize,
                             const std::vector<double>& defects, std::vector<Row>& rows) = 0;
+};
+
+/// An optional extension. Older distance backends retain their existing
+/// vtable and use the host chord sum with their own assignment derivatives.
+class ReactiveVoronoiChordBackend : public ReactiveVoronoiDistanceBackend {
+public:
+  virtual void chordRows(const std::vector<unsigned>& selection, unsigned firstSize,
+                         const std::vector<double>& defects, double epsilon, std::vector<Row>& rows) = 0;
+};
+
+/// Optional readout using the same ordered pairs as the derivative path.
+/// Zero epsilon selects the radial metric, positive epsilon the chord.
+/// Older extensions continue to return complete rows.
+class ReactiveVoronoiReadoutBackend : public ReactiveVoronoiChordBackend {
+public:
+  virtual double distanceValue(const std::vector<unsigned>& selection, unsigned firstSize,
+                               const std::vector<double>& defects, double epsilon) = 0;
 };
 
 using ReactiveVoronoiBackendFactory = std::unique_ptr<ReactiveVoronoiBackend>(*)(int centers,
